@@ -8,6 +8,17 @@ interface PendingTurn {
   assistantChunks: string[]
 }
 
+const SKIPPED_BLOCK_TYPES = new Set([
+  'reasoning',
+  'thinking',
+  'thought',
+  'redacted_thinking',
+  'tool_use',
+  'tool_result',
+  'tool-call',
+  'tool-result',
+])
+
 function extractTextFromEventData(data: unknown): string {
   if (!data || typeof data !== 'object') return ''
   const d = data as Record<string, unknown>
@@ -15,11 +26,17 @@ function extractTextFromEventData(data: unknown): string {
   if (typeof d.content === 'string') return d.content
   if (Array.isArray(d.content)) {
     return d.content
-      .map((item) =>
-        item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string'
-          ? (item as { text: string }).text
-          : '',
-      )
+      .map((item) => {
+        if (!item || typeof item !== 'object') return ''
+        const blk = item as { type?: unknown; text?: unknown }
+        if (typeof blk.type === 'string' && SKIPPED_BLOCK_TYPES.has(blk.type.toLowerCase())) {
+          return ''
+        }
+        if (blk.type === undefined || blk.type === 'text' || blk.type === 'output_text' || blk.type === 'input_text') {
+          return typeof blk.text === 'string' ? blk.text : ''
+        }
+        return ''
+      })
       .filter(Boolean)
       .join('\n')
   }
@@ -27,6 +44,14 @@ function extractTextFromEventData(data: unknown): string {
     return extractTextFromEventData(d.message)
   }
   return ''
+}
+
+function isSyntheticSystemText(text: string): boolean {
+  const trimmed = text.trim()
+  return (
+    trimmed.startsWith('<system-reminder>') ||
+    trimmed.startsWith('The user changed the approval policy')
+  )
 }
 
 export function installLifecycleHook(
@@ -83,7 +108,16 @@ export function installLifecycleHook(
     'session/event',
     (
       session: SessionLike,
-      event: { type?: string; data?: { error?: unknown; role?: string; summary?: string } },
+      event: {
+        type?: string
+        data?: {
+          error?: unknown
+          role?: string
+          summary?: string
+          source?: { kind?: string }
+          message?: { role?: string }
+        }
+      },
     ) => {
       const sid = String(session?.id ?? session?.header?.id ?? '')
       if (!sid || !event?.type) return
@@ -135,11 +169,19 @@ export function installLifecycleHook(
 
       const role =
         event.data?.role ??
+        event.data?.message?.role ??
         (t.includes('user') ? 'user' : t.includes('assistant') ? 'assistant' : undefined)
       if (!role || (role !== 'user' && role !== 'assistant')) return
 
+      if (role === 'user') {
+        const srcKind = event.data?.source?.kind
+        if (typeof srcKind === 'string' && srcKind !== 'user') {
+          return
+        }
+      }
+
       const text = extractTextFromEventData(event.data).trim()
-      if (!text) return
+      if (!text || isSyntheticSystemText(text)) return
       const buf = getBuf(sid, cwd)
       if (role === 'user') {
         buf.userChunks.push(text)

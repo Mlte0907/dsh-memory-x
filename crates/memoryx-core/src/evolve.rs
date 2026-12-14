@@ -57,12 +57,22 @@ impl MemoryStore {
 
         let mut distilled_memory_ids = Vec::new();
         if input.distill.unwrap_or(true) && !combined_for_distill.trim().is_empty() {
-            let candidates = extract_heuristic_candidates(&combined_for_distill);
+            let mut candidates = extract_heuristic_candidates(&combined_for_distill);
+            if candidates.is_empty() {
+                if let (Some(u), Some(a)) = (
+                    input.user_text.as_deref().map(str::trim),
+                    input.assistant_text.as_deref().map(str::trim),
+                ) {
+                    if let Some(fallback) = distill_turn_overview(u, a) {
+                        candidates.push(fallback);
+                    }
+                }
+            }
             for (hall, title, summary, keywords) in candidates {
                 let existing = self.list_memories(Some(&wing_slug), Some(hall), Some(MemoryStatus::Active), 40)?;
                 if let Some(dup) = existing
                     .iter()
-                    .find(|m| jaccard_tokens(&format!("{} {}", m.title, m.summary), &format!("{title} {summary}")) >= 0.72)
+                    .find(|m| jaccard_tokens(&format!("{} {}", m.title, m.summary), &format!("{title} {summary}")) >= 0.68)
                 {
                     let _ = self.update_memory_strength_and_keywords(
                         &dup.id,
@@ -90,10 +100,10 @@ impl MemoryStore {
                     session_id: Some(input.session_id.clone()),
                     importance: Some(match hall {
                         Hall::Pitfalls | Hall::GoldenCases => 0.85,
-                        Hall::Decisions | Hall::Profile => 0.80,
+                        Hall::Decisions | Hall::Profile | Hall::Atlas => 0.78,
                         _ => 0.65,
                     }),
-                    confidence: Some(0.75),
+                    confidence: Some(0.76),
                     supersedes_id: None,
                     external_embedding: None,
                 })?;
@@ -444,7 +454,10 @@ fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<St
     let mut seen_halls: HashMap<&'static str, usize> = HashMap::new();
 
     for raw_line in text.lines() {
-        let line = raw_line.trim().trim_start_matches(['-', '*', '•', ' ']);
+        let line = raw_line
+            .trim()
+            .trim_start_matches(['-', '*', '•', '#', '>', ' ']);
+        let line = line.trim().trim_matches('*').trim();
         let char_len = line.chars().count();
         if !(14..=420).contains(&char_len) {
             continue;
@@ -567,6 +580,21 @@ fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<St
             ],
         ) {
             Some(Hall::Profile)
+        } else if contains_any(
+            &lower,
+            &[
+                "一句话：",
+                "结论：",
+                "总结：",
+                "核心结论：",
+                "实测：",
+                "本机配置：",
+                "summary:",
+                "conclusion:",
+                "tldr:",
+            ],
+        ) {
+            Some(Hall::Atlas)
         } else {
             None
         };
@@ -593,6 +621,78 @@ fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<St
     }
 
     results
+}
+
+fn distill_turn_overview(
+    user_text: &str,
+    assistant_text: &str,
+) -> Option<(Hall, String, String, Vec<String>)> {
+    if user_text.chars().count() < 6 || assistant_text.chars().count() < 120 {
+        return None;
+    }
+    let user_line = user_text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('<'))?;
+    let u_lower = user_line.to_ascii_lowercase();
+    if [
+        "also check",
+        "maybe",
+        "skip;",
+        "the user changed the approval policy",
+    ]
+    .iter()
+    .any(|p| u_lower.starts_with(p))
+    {
+        return None;
+    }
+
+    let mut summary_line: Option<String> = None;
+    let mut in_fence = false;
+    for raw in assistant_text.lines() {
+        let s = raw.trim();
+        if s.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || s.is_empty() || s.starts_with("|--") || s.starts_with("| ---") {
+            continue;
+        }
+        let cleaned = s
+            .trim_start_matches(['#', '>', '-', '*', '|', ' '])
+            .replace("**", "");
+        let cleaned = cleaned.trim();
+        let len = cleaned.chars().count();
+        if len >= 20 && !cleaned.ends_with('?') && !cleaned.ends_with('？') {
+            if cleaned.contains("一句话") || cleaned.contains("结论") || summary_line.is_none() {
+                summary_line = Some(truncate_chars(cleaned, 240));
+                if cleaned.contains("一句话") || cleaned.contains("结论") {
+                    break;
+                }
+            }
+        }
+    }
+
+    let summary = summary_line?;
+    let hall = if contains_any(
+        assistant_text,
+        &["## ", "| ", "结论", "配置", "架构", "对比", "总结", "实测"],
+    ) {
+        Hall::Atlas
+    } else {
+        Hall::Episodes
+    };
+    let title = truncate_chars(user_line.trim_start_matches(['#', '>', '-', ' ']), 60);
+    let mut kws = Vec::new();
+    for tok in tokenize(&format!("{title} {summary}")) {
+        if tok.chars().count() >= 2 && !kws.contains(&tok) {
+            kws.push(tok);
+            if kws.len() >= 8 {
+                break;
+            }
+        }
+    }
+    Some((hall, title, summary, kws))
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {

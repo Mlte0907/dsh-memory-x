@@ -421,4 +421,28 @@ fn obsidian_links_galaxy_graph_atomic_notes_and_platform_attribution() {
     .unwrap();
     assert!(note_disk.contains("## Outgoing Links"));
     assert!(note_disk.contains(&format!("[[galaxy-app/notes/{}|Use SVG Force Galaxy Graph]]", first.id)));
+
+    // Substantive config/analysis turn without explicit tags distills automatically into Hall::Atlas
+    let turn_cap = store
+        .capture_turn(&CaptureTurnInput {
+            wing_slug: Some("galaxy-app".into()),
+            cwd: None,
+            room_slug: Some("env".into()),
+            session_id: "s-atlas-turn".into(),
+            source_host: Some("dsh".into()),
+            user_text: Some("获取本机配置，然后对比本机系统和 macOS 15".into()),
+            assistant_text: Some(
+                "## 一、本机配置（实测）\n\n一句话：华硕 S550CM（2012 年款）笔记本，搭载 Intel Core i5-3317U，运行 Ubuntu 26.10。\n\n| 项目 | 实测值 |\n|---|---|\n| 机型 | S550CM |\n结论：该机型无官方支持的 macOS 15 驱动路径。"
+                    .into(),
+            ),
+            distill: Some(true),
+        })
+        .unwrap();
+    assert!(!turn_cap.distilled_memory_ids.is_empty());
+    let atlas_card = store
+        .get_memory(&turn_cap.distilled_memory_ids[0])
+        .unwrap()
+        .unwrap();
+    assert_eq!(atlas_card.hall, Hall::Atlas);
+    assert!(atlas_card.summary.contains("S550CM"));
 }

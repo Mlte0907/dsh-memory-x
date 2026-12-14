@@ -379,6 +379,10 @@ var PANEL_CSS = `
   margin-bottom: 12px;
   font-size: 12px;
 }
+[data-conversation-scroll]:has([data-mx-surface]) > [data-composer-seat]:not(:has([data-approval-key],[data-plan-review-key])),
+[data-conversation-content]:has([data-mx-surface]) [data-width-handle] {
+  display: none !important;
+}
 `;
 function resolveCurrentCwd(ctx) {
   const byId = ctx.get?.("sessions")?.list?.getSnapshot?.()?.byId;
@@ -1405,7 +1409,7 @@ function MemoryXPanel(props) {
   };
   return h(
     "div",
-    { className: "mx-root" },
+    { className: "mx-root", "data-mx-surface": "" },
     // Header
     h(
       "div",

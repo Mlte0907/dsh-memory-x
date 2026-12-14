@@ -364,6 +364,10 @@ const PANEL_CSS = `
   margin-bottom: 12px;
   font-size: 12px;
 }
+[data-conversation-scroll]:has([data-mx-surface]) > [data-composer-seat]:not(:has([data-approval-key],[data-plan-review-key])),
+[data-conversation-content]:has([data-mx-surface]) [data-width-handle] {
+  display: none !important;
+}
 `
 
 function resolveCurrentCwd(ctx: ClientCtx): string | undefined {
@@ -1556,7 +1560,7 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
 
   return h(
     'div',
-    { className: 'mx-root' },
+    { className: 'mx-root', 'data-mx-surface': '' },
     // Header
     h(
       'div',

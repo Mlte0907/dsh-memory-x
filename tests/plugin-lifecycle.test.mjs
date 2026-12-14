@@ -252,18 +252,45 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
     assert.equal(codeVal.ok, true)
     assert.deepEqual(codeVal.value, ['pitfalls'])
 
-    // Test turn capture + compaction recovery snapshot
+    // Test real DSH user/message + assistant/message capture (blocking reasoning & system-reminder noise)
     await host.emit(
       'session/event',
       { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
-      { type: 'message/user', data: { role: 'user', text: '记住：默认优先用 Rust 实现核心检索。' } },
+      {
+        type: 'user/message',
+        data: {
+          role: 'user',
+          source: { kind: 'runtime-context' },
+          content: [{ type: 'text', text: '<system-reminder>Synthetic runtime context</system-reminder>' }],
+        },
+      },
     )
     await host.emit(
       'session/event',
       { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
       {
-        type: 'message/assistant',
-        data: { role: 'assistant', text: '踩坑：Rust 编译好之后要同步更新 dist/index.mjs。' },
+        type: 'user/message',
+        data: {
+          role: 'user',
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: '记住：默认优先用 Rust 实现核心检索。' }],
+        },
+      },
+    )
+    await host.emit(
+      'session/event',
+      { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
+      {
+        type: 'assistant/message',
+        data: {
+          message: {
+            role: 'assistant',
+            content: [
+              { type: 'reasoning', text: 'Also check secret internal reasoning? Skip; should never leak.' },
+              { type: 'text', text: '踩坑：Rust 编译好之后要同步更新 dist/index.mjs。' },
+            ],
+          },
+        },
       },
     )
     await host.emit('agent/turn-stopping', {
@@ -328,6 +355,9 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
     const memListJson = await callRoute('GET', `/api/memoryx/memories?wing=${encodeURIComponent(statusJson.wings[1].slug)}`)
     assert.equal(memListJson.ok, true)
     assert.ok(memListJson.items.some((m) => m.title === 'Embedded DSH panel proxy'))
+    assert.ok(memListJson.items.some((m) => String(m.summary).includes('默认优先用 Rust') || String(m.summary).includes('dist/index.mjs')))
+    assert.ok(!memListJson.items.some((m) => String(m.summary).includes('secret internal reasoning')))
+    assert.ok(!memListJson.items.some((m) => String(m.summary).includes('Synthetic runtime context')))
 
     const codeApiJson = await callRoute('POST', '/api/memoryx/code', {
       cwd: workspaceDir,
@@ -544,6 +574,8 @@ test('dist/client.js loads in DSH __ModuleLoader__ and registers sidebar + conve
     assert.ok(panelTreeJson.includes('全自动进化中'), 'autonomous status pill should be present')
     assert.ok(panelTreeJson.includes('星系图谱'), 'galaxy graph tab should be present')
     assert.ok(panelTreeJson.includes('笔记与宫殿'), 'notes & palace tab should be present')
+    assert.ok(panelTreeJson.includes('data-mx-surface'), 'surface attribute should hide DSH bottom composer')
+    assert.ok(clientCode.includes('data-composer-seat'), 'composer-hiding CSS rule should be bundled')
   } finally {
     globalThis.window = origWindow
   }

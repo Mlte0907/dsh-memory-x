@@ -813,20 +813,42 @@ function registerMemoryXApi(ctx, client, logger) {
 }
 
 // src/lifecycle-hook.ts
+var SKIPPED_BLOCK_TYPES = /* @__PURE__ */ new Set([
+  "reasoning",
+  "thinking",
+  "thought",
+  "redacted_thinking",
+  "tool_use",
+  "tool_result",
+  "tool-call",
+  "tool-result"
+]);
 function extractTextFromEventData(data) {
   if (!data || typeof data !== "object") return "";
   const d = data;
   if (typeof d.text === "string") return d.text;
   if (typeof d.content === "string") return d.content;
   if (Array.isArray(d.content)) {
-    return d.content.map(
-      (item) => item && typeof item === "object" && typeof item.text === "string" ? item.text : ""
-    ).filter(Boolean).join("\n");
+    return d.content.map((item) => {
+      if (!item || typeof item !== "object") return "";
+      const blk = item;
+      if (typeof blk.type === "string" && SKIPPED_BLOCK_TYPES.has(blk.type.toLowerCase())) {
+        return "";
+      }
+      if (blk.type === void 0 || blk.type === "text" || blk.type === "output_text" || blk.type === "input_text") {
+        return typeof blk.text === "string" ? blk.text : "";
+      }
+      return "";
+    }).filter(Boolean).join("\n");
   }
   if (d.message && typeof d.message === "object") {
     return extractTextFromEventData(d.message);
   }
   return "";
+}
+function isSyntheticSystemText(text) {
+  const trimmed = text.trim();
+  return trimmed.startsWith("<system-reminder>") || trimmed.startsWith("The user changed the approval policy");
 }
 function installLifecycleHook(ctx, client, recallCtrl, config, logger) {
   const buffers = /* @__PURE__ */ new Map();
@@ -896,10 +918,16 @@ function installLifecycleHook(ctx, client, recallCtrl, config, logger) {
       if (t.includes("reasoning") || t.includes("thinking") || t.includes("thought") || t.includes("tool") || t.includes("delta") || t.includes("chunk") || t.includes("stream")) {
         return;
       }
-      const role = event.data?.role ?? (t.includes("user") ? "user" : t.includes("assistant") ? "assistant" : void 0);
+      const role = event.data?.role ?? event.data?.message?.role ?? (t.includes("user") ? "user" : t.includes("assistant") ? "assistant" : void 0);
       if (!role || role !== "user" && role !== "assistant") return;
+      if (role === "user") {
+        const srcKind = event.data?.source?.kind;
+        if (typeof srcKind === "string" && srcKind !== "user") {
+          return;
+        }
+      }
       const text = extractTextFromEventData(event.data).trim();
-      if (!text) return;
+      if (!text || isSyntheticSystemText(text)) return;
       const buf = getBuf(sid, cwd);
       if (role === "user") {
         buf.userChunks.push(text);
