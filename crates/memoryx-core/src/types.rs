@@ -317,6 +317,8 @@ pub struct ConsolidationReport {
     pub created_tunnels: usize,
     pub refreshed_briefs: usize,
     pub vault_files_written: usize,
+    #[serde(default)]
+    pub auto_archived: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

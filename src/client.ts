@@ -598,16 +598,13 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
   const [memSearch, setMemSearch] = useState<string>('')
   const [selectedCardId, setSelectedCardId] = useState<string>('')
   const [drawerCache, setDrawerCache] = useState<Record<string, any>>({})
-  const [showWriteBox, setShowWriteBox] = useState<boolean>(false)
   const [setupInfo, setSetupInfo] = useState<any>(null)
 
   const [barMetric, setBarMetric] = useState<'tokens' | 'memories'>('tokens')
   const [heatMetric, setHeatMetric] = useState<'activity' | 'tokens'>('activity')
 
   const [loading, setLoading] = useState<boolean>(false)
-  const [evolving, setEvolving] = useState<boolean>(false)
   const [error, setError] = useState<string>('')
-  const [notice, setNotice] = useState<string>('')
   const [copiedKey, setCopiedKey] = useState<string>('')
 
   // Search & Code Mode
@@ -617,16 +614,6 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
     'const hits = mem.search("Cordis", { limit: 6 });\nreturn hits.map(h => ({ id: h.id, hall: h.hall, title: h.title, score: Number(h.score.toFixed(2)) }));',
   )
   const [codeOut, setCodeOut] = useState<string>('')
-
-  // Write form
-  const [writeHall, setWriteHall] = useState<string>('pitfalls')
-  const [writeRoom, setWriteRoom] = useState<string>('general')
-  const [writeTitle, setWriteTitle] = useState<string>('')
-  const [writeSummary, setWriteSummary] = useState<string>('')
-  const [writeCause, setWriteCause] = useState<string>('')
-  const [writePrevention, setWritePrevention] = useState<string>('')
-  const [writeKeywords, setWriteKeywords] = useState<string>('')
-  const [saving, setSaving] = useState<boolean>(false)
 
   const activeCwd = props.currentCwd?.()
 
@@ -703,27 +690,6 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
     void loadAll(wing)
   }
 
-  const onEvolve = async () => {
-    setEvolving(true)
-    setError('')
-    setNotice('')
-    try {
-      const res = await fetchJson<any>(`${BASE}/evolve`, {
-        method: 'POST',
-        body: JSON.stringify({ wing_slug: selectedWing || undefined }),
-      })
-      const r = res.report || {}
-      setNotice(
-        `自进化完成：合并 ${r.merged_duplicates ?? 0} · 替代 ${r.superseded_conflicts ?? 0} · 跨项目晋升 ${r.promoted_global ?? 0} · 同步 Vault ${r.vault_files_written ?? 0} 文件`,
-      )
-      await loadAll(selectedWing)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setEvolving(false)
-    }
-  }
-
   const onLoadDrawer = async (drawerId: string) => {
     if (!drawerId || drawerCache[drawerId]) return
     try {
@@ -733,55 +699,6 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  const onDeleteOrArchive = async (id: string, kind: 'archive' | 'delete') => {
-    setError('')
-    try {
-      await fetchJson<any>(`${BASE}/memory/${kind}`, {
-        method: 'POST',
-        body: JSON.stringify({ id }),
-      })
-      setNotice(kind === 'delete' ? `已彻底删除 ${id}` : `已归档 ${id}`)
-      await loadAll(selectedWing)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    }
-  }
-
-  const onSaveMemory = async () => {
-    if (!writeTitle.trim() || !writeSummary.trim()) return
-    setSaving(true)
-    setError('')
-    try {
-      const res = await fetchJson<any>(`${BASE}/save`, {
-        method: 'POST',
-        body: JSON.stringify({
-          wing_slug: selectedWing || undefined,
-          cwd: activeCwd,
-          room_slug: writeRoom || 'general',
-          hall: writeHall,
-          title: writeTitle,
-          summary: writeSummary,
-          cause: writeCause || undefined,
-          prevention: writePrevention || undefined,
-          keywords: writeKeywords || undefined,
-        }),
-      })
-      setWriteTitle('')
-      setWriteSummary('')
-      setWriteCause('')
-      setWritePrevention('')
-      setWriteKeywords('')
-      setShowWriteBox(false)
-      setSelectedCardId(res?.card?.id || '')
-      setNotice(`已写入 [${res?.card?.id ?? 'ok'}]`)
-      await loadAll(selectedWing)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err))
-    } finally {
-      setSaving(false)
     }
   }
 
@@ -897,24 +814,26 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
           loading ? '加载中...' : '刷新',
         ),
         h(
-          'button',
-          { className: 'mx-btn', disabled: evolving, onClick: () => void onEvolve() },
-          evolving ? '整理中...' : '自进化整理',
+          'span',
+          {
+            className: 'mx-pill',
+            style: {
+              borderColor: 'rgba(52,211,153,0.4)',
+              color: '#34d399',
+              background: 'rgba(16,185,129,0.08)',
+              cursor: 'pointer',
+            },
+            title: analytics?.auto_evolution?.last_run_at
+              ? `最近自动进化：${String(analytics.auto_evolution.last_run_at)}`
+              : '全自动后台提取、合并、晋升与归档中',
+            onClick: () => setView('overview'),
+          },
+          '● 全自动进化中',
         ),
       ),
     ),
 
     error ? h('div', { className: 'mx-err' }, error) : null,
-    notice
-      ? h(
-          'div',
-          {
-            className: 'mx-bento-card',
-            style: { marginBottom: 12, padding: '8px 12px', borderColor: 'rgba(52,211,153,0.4)' },
-          },
-          h('span', { style: { fontSize: 12, color: '#34d399' } }, notice),
-        )
-      : null,
 
     // VIEW 1: Bento Overview Dashboard
     view === 'overview' && analytics
@@ -1112,6 +1031,38 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
                   ),
                 ),
               ),
+              analytics.auto_evolution
+                ? h(
+                    'div',
+                    {
+                      style: {
+                        marginTop: 10,
+                        paddingTop: 8,
+                        borderTop: '1px solid rgba(127,127,127,0.16)',
+                        fontSize: 11,
+                        color: '#94a3b8',
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                      },
+                    },
+                    h(
+                      'span',
+                      null,
+                      analytics.auto_evolution.last_run_at
+                        ? `● 全自动巡检运行中 · 最近整理：${String(analytics.auto_evolution.last_run_at).slice(0, 19).replace('T', ' ')}`
+                        : '● 全自动巡检运行中（空闲 60s 或每 5 轮自动整理归档）',
+                    ),
+                    analytics.auto_evolution.last_report
+                      ? h(
+                          'span',
+                          null,
+                          `自动归档 ${analytics.auto_evolution.last_report.auto_archived ?? 0} · 合并 ${analytics.auto_evolution.last_report.merged_duplicates ?? 0} · 替代 ${analytics.auto_evolution.last_report.superseded_conflicts ?? 0} · 跨项目晋升 ${analytics.auto_evolution.last_report.promoted_global ?? 0}`,
+                        )
+                      : null,
+                  )
+                : null,
             ),
           ),
 
@@ -1227,7 +1178,7 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
                 ? h(
                     'div',
                     { className: 'mx-muted' },
-                    '当多个项目出现相似踩坑或新决策替代旧决策时，点击「自进化整理」将自动建立跨项目隧道。',
+                    '当多个项目出现相似踩坑或新决策替代旧决策时，后台全自动引擎会自动建立跨项目隧道并同步 Vault。',
                   )
                 : h(
                     'div',
@@ -1280,78 +1231,11 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
               }),
             ),
             h(
-              'button',
-              { className: 'mx-btn', onClick: () => setShowWriteBox(!showWriteBox) },
-              showWriteBox ? '收起录入' : '+ 写入新记忆',
+              'span',
+              { className: 'mx-card-sub' },
+              '由后台自主蒸馏与自动归档维护（只读观测视图）',
             ),
           ),
-
-          showWriteBox
-            ? h(
-                'div',
-                { className: 'mx-bento-card', style: { marginBottom: 12 } },
-                h(
-                  'div',
-                  { className: 'mx-row', style: { marginBottom: 8 } },
-                  h(
-                    'select',
-                    { className: 'mx-select', value: writeHall, onChange: (e: any) => setWriteHall(e.target.value) },
-                    Object.entries(HALL_META)
-                      .filter(([k]) => k !== 'episodes')
-                      .map(([k, v]) => h('option', { key: k, value: k }, `${k} · ${v.label}`)),
-                  ),
-                  h('input', {
-                    className: 'mx-input',
-                    placeholder: 'Room 模块（默认 general）',
-                    value: writeRoom,
-                    onChange: (e: any) => setWriteRoom(e.target.value),
-                  }),
-                  h('input', {
-                    className: 'mx-input',
-                    style: { flex: 1, minWidth: 200 },
-                    placeholder: '标题（必填）',
-                    value: writeTitle,
-                    onChange: (e: any) => setWriteTitle(e.target.value),
-                  }),
-                ),
-                h('textarea', {
-                  className: 'mx-textarea',
-                  rows: 2,
-                  placeholder: '核心经验 / 避坑结论 / 决策内容（必填）',
-                  value: writeSummary,
-                  onChange: (e: any) => setWriteSummary(e.target.value),
-                }),
-                h(
-                  'div',
-                  { className: 'mx-row', style: { marginTop: 8 } },
-                  h('input', {
-                    className: 'mx-input',
-                    style: { flex: 1 },
-                    placeholder: '根因 cause（可选）',
-                    value: writeCause,
-                    onChange: (e: any) => setWriteCause(e.target.value),
-                  }),
-                  h('input', {
-                    className: 'mx-input',
-                    style: { flex: 1 },
-                    placeholder: '防复发规则 prevention（可选）',
-                    value: writePrevention,
-                    onChange: (e: any) => setWritePrevention(e.target.value),
-                  }),
-                  h('input', {
-                    className: 'mx-input',
-                    placeholder: '关键词（逗号分隔）',
-                    value: writeKeywords,
-                    onChange: (e: any) => setWriteKeywords(e.target.value),
-                  }),
-                  h(
-                    'button',
-                    { className: 'mx-btn', disabled: saving, onClick: () => void onSaveMemory() },
-                    saving ? '保存中...' : '保存卡片',
-                  ),
-                ),
-              )
-            : null,
 
           h(
             'div',
@@ -1405,18 +1289,9 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
                       ),
                     ),
                     h(
-                      'div',
-                      { className: 'mx-row' },
-                      h(
-                        'button',
-                        { className: 'mx-btn secondary', onClick: () => void onDeleteOrArchive(activeCard.id, 'archive') },
-                        '归档',
-                      ),
-                      h(
-                        'button',
-                        { className: 'mx-btn danger', onClick: () => void onDeleteOrArchive(activeCard.id, 'delete') },
-                        '删除',
-                      ),
+                      'span',
+                      { className: 'mx-pill' },
+                      `召回 ${activeCard.recall_count ?? 0} 次 · ${activeCard.status ?? 'active'}`,
                     ),
                   ),
                   h('div', { style: { marginBottom: 10 } }, activeCard.summary),

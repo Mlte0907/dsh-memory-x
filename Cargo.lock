@@ -1313,6 +1313,7 @@ name = "memoryx-daemon"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "chrono",
  "clap",
  "dirs",
  "memoryx-core",

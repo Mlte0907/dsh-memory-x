@@ -582,14 +582,11 @@ function MemoryXPanel(props) {
   const [memSearch, setMemSearch] = useState("");
   const [selectedCardId, setSelectedCardId] = useState("");
   const [drawerCache, setDrawerCache] = useState({});
-  const [showWriteBox, setShowWriteBox] = useState(false);
   const [setupInfo, setSetupInfo] = useState(null);
   const [barMetric, setBarMetric] = useState("tokens");
   const [heatMetric, setHeatMetric] = useState("activity");
   const [loading, setLoading] = useState(false);
-  const [evolving, setEvolving] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
   const [copiedKey, setCopiedKey] = useState("");
   const [queryText, setQueryText] = useState("");
   const [recallHits, setRecallHits] = useState(null);
@@ -597,14 +594,6 @@ function MemoryXPanel(props) {
     'const hits = mem.search("Cordis", { limit: 6 });\nreturn hits.map(h => ({ id: h.id, hall: h.hall, title: h.title, score: Number(h.score.toFixed(2)) }));'
   );
   const [codeOut, setCodeOut] = useState("");
-  const [writeHall, setWriteHall] = useState("pitfalls");
-  const [writeRoom, setWriteRoom] = useState("general");
-  const [writeTitle, setWriteTitle] = useState("");
-  const [writeSummary, setWriteSummary] = useState("");
-  const [writeCause, setWriteCause] = useState("");
-  const [writePrevention, setWritePrevention] = useState("");
-  const [writeKeywords, setWriteKeywords] = useState("");
-  const [saving, setSaving] = useState(false);
   const activeCwd = props.currentCwd?.();
   const copyText = async (key, text) => {
     if (!text) return;
@@ -669,26 +658,6 @@ function MemoryXPanel(props) {
     if (jumpToPalace) setView("palace");
     void loadAll(wing);
   };
-  const onEvolve = async () => {
-    setEvolving(true);
-    setError("");
-    setNotice("");
-    try {
-      const res = await fetchJson(`${BASE}/evolve`, {
-        method: "POST",
-        body: JSON.stringify({ wing_slug: selectedWing || void 0 })
-      });
-      const r = res.report || {};
-      setNotice(
-        `\u81EA\u8FDB\u5316\u5B8C\u6210\uFF1A\u5408\u5E76 ${r.merged_duplicates ?? 0} \xB7 \u66FF\u4EE3 ${r.superseded_conflicts ?? 0} \xB7 \u8DE8\u9879\u76EE\u664B\u5347 ${r.promoted_global ?? 0} \xB7 \u540C\u6B65 Vault ${r.vault_files_written ?? 0} \u6587\u4EF6`
-      );
-      await loadAll(selectedWing);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setEvolving(false);
-    }
-  };
   const onLoadDrawer = async (drawerId) => {
     if (!drawerId || drawerCache[drawerId]) return;
     try {
@@ -698,53 +667,6 @@ function MemoryXPanel(props) {
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-  const onDeleteOrArchive = async (id, kind) => {
-    setError("");
-    try {
-      await fetchJson(`${BASE}/memory/${kind}`, {
-        method: "POST",
-        body: JSON.stringify({ id })
-      });
-      setNotice(kind === "delete" ? `\u5DF2\u5F7B\u5E95\u5220\u9664 ${id}` : `\u5DF2\u5F52\u6863 ${id}`);
-      await loadAll(selectedWing);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-  const onSaveMemory = async () => {
-    if (!writeTitle.trim() || !writeSummary.trim()) return;
-    setSaving(true);
-    setError("");
-    try {
-      const res = await fetchJson(`${BASE}/save`, {
-        method: "POST",
-        body: JSON.stringify({
-          wing_slug: selectedWing || void 0,
-          cwd: activeCwd,
-          room_slug: writeRoom || "general",
-          hall: writeHall,
-          title: writeTitle,
-          summary: writeSummary,
-          cause: writeCause || void 0,
-          prevention: writePrevention || void 0,
-          keywords: writeKeywords || void 0
-        })
-      });
-      setWriteTitle("");
-      setWriteSummary("");
-      setWriteCause("");
-      setWritePrevention("");
-      setWriteKeywords("");
-      setShowWriteBox(false);
-      setSelectedCardId(res?.card?.id || "");
-      setNotice(`\u5DF2\u5199\u5165 [${res?.card?.id ?? "ok"}]`);
-      await loadAll(selectedWing);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
     }
   };
   const onRecall = async () => {
@@ -847,21 +769,23 @@ function MemoryXPanel(props) {
           loading ? "\u52A0\u8F7D\u4E2D..." : "\u5237\u65B0"
         ),
         h(
-          "button",
-          { className: "mx-btn", disabled: evolving, onClick: () => void onEvolve() },
-          evolving ? "\u6574\u7406\u4E2D..." : "\u81EA\u8FDB\u5316\u6574\u7406"
+          "span",
+          {
+            className: "mx-pill",
+            style: {
+              borderColor: "rgba(52,211,153,0.4)",
+              color: "#34d399",
+              background: "rgba(16,185,129,0.08)",
+              cursor: "pointer"
+            },
+            title: analytics?.auto_evolution?.last_run_at ? `\u6700\u8FD1\u81EA\u52A8\u8FDB\u5316\uFF1A${String(analytics.auto_evolution.last_run_at)}` : "\u5168\u81EA\u52A8\u540E\u53F0\u63D0\u53D6\u3001\u5408\u5E76\u3001\u664B\u5347\u4E0E\u5F52\u6863\u4E2D",
+            onClick: () => setView("overview")
+          },
+          "\u25CF \u5168\u81EA\u52A8\u8FDB\u5316\u4E2D"
         )
       )
     ),
     error ? h("div", { className: "mx-err" }, error) : null,
-    notice ? h(
-      "div",
-      {
-        className: "mx-bento-card",
-        style: { marginBottom: 12, padding: "8px 12px", borderColor: "rgba(52,211,153,0.4)" }
-      },
-      h("span", { style: { fontSize: 12, color: "#34d399" } }, notice)
-    ) : null,
     // VIEW 1: Bento Overview Dashboard
     view === "overview" && analytics ? h(
       "div",
@@ -1052,7 +976,33 @@ function MemoryXPanel(props) {
                 )
               )
             )
-          )
+          ),
+          analytics.auto_evolution ? h(
+            "div",
+            {
+              style: {
+                marginTop: 10,
+                paddingTop: 8,
+                borderTop: "1px solid rgba(127,127,127,0.16)",
+                fontSize: 11,
+                color: "#94a3b8",
+                display: "flex",
+                justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8
+              }
+            },
+            h(
+              "span",
+              null,
+              analytics.auto_evolution.last_run_at ? `\u25CF \u5168\u81EA\u52A8\u5DE1\u68C0\u8FD0\u884C\u4E2D \xB7 \u6700\u8FD1\u6574\u7406\uFF1A${String(analytics.auto_evolution.last_run_at).slice(0, 19).replace("T", " ")}` : "\u25CF \u5168\u81EA\u52A8\u5DE1\u68C0\u8FD0\u884C\u4E2D\uFF08\u7A7A\u95F2 60s \u6216\u6BCF 5 \u8F6E\u81EA\u52A8\u6574\u7406\u5F52\u6863\uFF09"
+            ),
+            analytics.auto_evolution.last_report ? h(
+              "span",
+              null,
+              `\u81EA\u52A8\u5F52\u6863 ${analytics.auto_evolution.last_report.auto_archived ?? 0} \xB7 \u5408\u5E76 ${analytics.auto_evolution.last_report.merged_duplicates ?? 0} \xB7 \u66FF\u4EE3 ${analytics.auto_evolution.last_report.superseded_conflicts ?? 0} \xB7 \u8DE8\u9879\u76EE\u664B\u5347 ${analytics.auto_evolution.last_report.promoted_global ?? 0}`
+            ) : null
+          ) : null
         )
       ),
       // Row 3: Wings + Keywords + Tunnels
@@ -1162,7 +1112,7 @@ function MemoryXPanel(props) {
           recentTunnels.length === 0 ? h(
             "div",
             { className: "mx-muted" },
-            "\u5F53\u591A\u4E2A\u9879\u76EE\u51FA\u73B0\u76F8\u4F3C\u8E29\u5751\u6216\u65B0\u51B3\u7B56\u66FF\u4EE3\u65E7\u51B3\u7B56\u65F6\uFF0C\u70B9\u51FB\u300C\u81EA\u8FDB\u5316\u6574\u7406\u300D\u5C06\u81EA\u52A8\u5EFA\u7ACB\u8DE8\u9879\u76EE\u96A7\u9053\u3002"
+            "\u5F53\u591A\u4E2A\u9879\u76EE\u51FA\u73B0\u76F8\u4F3C\u8E29\u5751\u6216\u65B0\u51B3\u7B56\u66FF\u4EE3\u65E7\u51B3\u7B56\u65F6\uFF0C\u540E\u53F0\u5168\u81EA\u52A8\u5F15\u64CE\u4F1A\u81EA\u52A8\u5EFA\u7ACB\u8DE8\u9879\u76EE\u96A7\u9053\u5E76\u540C\u6B65 Vault\u3002"
           ) : h(
             "div",
             { className: "mx-dist-list" },
@@ -1211,73 +1161,11 @@ function MemoryXPanel(props) {
           })
         ),
         h(
-          "button",
-          { className: "mx-btn", onClick: () => setShowWriteBox(!showWriteBox) },
-          showWriteBox ? "\u6536\u8D77\u5F55\u5165" : "+ \u5199\u5165\u65B0\u8BB0\u5FC6"
+          "span",
+          { className: "mx-card-sub" },
+          "\u7531\u540E\u53F0\u81EA\u4E3B\u84B8\u998F\u4E0E\u81EA\u52A8\u5F52\u6863\u7EF4\u62A4\uFF08\u53EA\u8BFB\u89C2\u6D4B\u89C6\u56FE\uFF09"
         )
       ),
-      showWriteBox ? h(
-        "div",
-        { className: "mx-bento-card", style: { marginBottom: 12 } },
-        h(
-          "div",
-          { className: "mx-row", style: { marginBottom: 8 } },
-          h(
-            "select",
-            { className: "mx-select", value: writeHall, onChange: (e) => setWriteHall(e.target.value) },
-            Object.entries(HALL_META).filter(([k]) => k !== "episodes").map(([k, v]) => h("option", { key: k, value: k }, `${k} \xB7 ${v.label}`))
-          ),
-          h("input", {
-            className: "mx-input",
-            placeholder: "Room \u6A21\u5757\uFF08\u9ED8\u8BA4 general\uFF09",
-            value: writeRoom,
-            onChange: (e) => setWriteRoom(e.target.value)
-          }),
-          h("input", {
-            className: "mx-input",
-            style: { flex: 1, minWidth: 200 },
-            placeholder: "\u6807\u9898\uFF08\u5FC5\u586B\uFF09",
-            value: writeTitle,
-            onChange: (e) => setWriteTitle(e.target.value)
-          })
-        ),
-        h("textarea", {
-          className: "mx-textarea",
-          rows: 2,
-          placeholder: "\u6838\u5FC3\u7ECF\u9A8C / \u907F\u5751\u7ED3\u8BBA / \u51B3\u7B56\u5185\u5BB9\uFF08\u5FC5\u586B\uFF09",
-          value: writeSummary,
-          onChange: (e) => setWriteSummary(e.target.value)
-        }),
-        h(
-          "div",
-          { className: "mx-row", style: { marginTop: 8 } },
-          h("input", {
-            className: "mx-input",
-            style: { flex: 1 },
-            placeholder: "\u6839\u56E0 cause\uFF08\u53EF\u9009\uFF09",
-            value: writeCause,
-            onChange: (e) => setWriteCause(e.target.value)
-          }),
-          h("input", {
-            className: "mx-input",
-            style: { flex: 1 },
-            placeholder: "\u9632\u590D\u53D1\u89C4\u5219 prevention\uFF08\u53EF\u9009\uFF09",
-            value: writePrevention,
-            onChange: (e) => setWritePrevention(e.target.value)
-          }),
-          h("input", {
-            className: "mx-input",
-            placeholder: "\u5173\u952E\u8BCD\uFF08\u9017\u53F7\u5206\u9694\uFF09",
-            value: writeKeywords,
-            onChange: (e) => setWriteKeywords(e.target.value)
-          }),
-          h(
-            "button",
-            { className: "mx-btn", disabled: saving, onClick: () => void onSaveMemory() },
-            saving ? "\u4FDD\u5B58\u4E2D..." : "\u4FDD\u5B58\u5361\u7247"
-          )
-        )
-      ) : null,
       h(
         "div",
         { className: "mx-palace-grid" },
@@ -1326,18 +1214,9 @@ function MemoryXPanel(props) {
               )
             ),
             h(
-              "div",
-              { className: "mx-row" },
-              h(
-                "button",
-                { className: "mx-btn secondary", onClick: () => void onDeleteOrArchive(activeCard.id, "archive") },
-                "\u5F52\u6863"
-              ),
-              h(
-                "button",
-                { className: "mx-btn danger", onClick: () => void onDeleteOrArchive(activeCard.id, "delete") },
-                "\u5220\u9664"
-              )
+              "span",
+              { className: "mx-pill" },
+              `\u53EC\u56DE ${activeCard.recall_count ?? 0} \u6B21 \xB7 ${activeCard.status ?? "active"}`
             )
           ),
           h("div", { style: { marginBottom: 10 } }, activeCard.summary),

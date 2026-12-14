@@ -1,7 +1,7 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -11,8 +11,8 @@ use axum::response::{Html, IntoResponse};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use memoryx_core::{
-    estimate_tokens, run_code, sync_vault, CaptureTurnInput, Hall, MemoryStatus, MemoryStore,
-    RecallQuery, SaveMemoryInput,
+    estimate_tokens, run_code, sync_vault, CaptureTurnInput, ConsolidationReport, Hall,
+    MemoryStatus, MemoryStore, RecallQuery, SaveMemoryInput,
 };
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -27,6 +27,11 @@ pub struct DaemonState {
     pub store: Arc<Mutex<MemoryStore>>,
     pub vault_dir: PathBuf,
     pub last_activity_epoch: Arc<AtomicU64>,
+    pub dirty: Arc<AtomicBool>,
+    pub pending_turns: Arc<AtomicU64>,
+    pub last_evolve_epoch: Arc<AtomicU64>,
+    pub last_auto_evolve_at: Arc<Mutex<Option<String>>>,
+    pub last_evolve_report: Arc<Mutex<Option<ConsolidationReport>>>,
 }
 
 impl DaemonState {
@@ -34,6 +39,40 @@ impl DaemonState {
         self.last_activity_epoch
             .store(now_epoch(), Ordering::Relaxed);
     }
+
+    fn mark_dirty(&self, is_turn: bool) {
+        self.touch();
+        self.dirty.store(true, Ordering::Relaxed);
+        if is_turn {
+            self.pending_turns.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn record_evolve(&self, rep: ConsolidationReport) {
+        let ts = chrono::Utc::now().to_rfc3339();
+        self.dirty.store(false, Ordering::Relaxed);
+        self.pending_turns.store(0, Ordering::Relaxed);
+        self.last_evolve_epoch.store(now_epoch(), Ordering::Relaxed);
+        if let Ok(mut at) = self.last_auto_evolve_at.lock() {
+            *at = Some(ts);
+        }
+        if let Ok(mut lr) = self.last_evolve_report.lock() {
+            *lr = Some(rep);
+        }
+    }
+}
+
+fn run_autonomous_evolve(st: &DaemonState, wing_slug: Option<&str>) -> Result<ConsolidationReport, String> {
+    let guard = st
+        .store
+        .lock()
+        .map_err(|_| "lock poisoned".to_string())?;
+    let rep = guard
+        .consolidate(wing_slug, Some(&st.vault_dir))
+        .map_err(|e| e.to_string())?;
+    drop(guard);
+    st.record_evolve(rep.clone());
+    Ok(rep)
 }
 
 fn now_epoch() -> u64 {
@@ -118,26 +157,54 @@ pub async fn run_daemon(bind_host: &str, port: u16) -> Result<(), Box<dyn std::e
         store: Arc::new(Mutex::new(store)),
         vault_dir: vault_dir.clone(),
         last_activity_epoch: Arc::new(AtomicU64::new(now_epoch())),
+        dirty: Arc::new(AtomicBool::new(false)),
+        pending_turns: Arc::new(AtomicU64::new(0)),
+        last_evolve_epoch: Arc::new(AtomicU64::new(0)),
+        last_auto_evolve_at: Arc::new(Mutex::new(None)),
+        last_evolve_report: Arc::new(Mutex::new(None)),
     };
 
-    // Background self-evolution consolidation task (idle >= 30 mins).
+    // Initial startup autonomous consolidation (cleans any legacy noise & syncs briefs/vault 5s after boot).
+    let boot_state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        match run_autonomous_evolve(&boot_state, None) {
+            Ok(rep) => info!(?rep, "startup autonomous consolidation completed"),
+            Err(e) => warn!(error = %e, "startup autonomous consolidation failed"),
+        }
+    });
+
+    // Event-driven autonomous self-evolution loop (every 20s):
+    // triggers if (dirty AND (idle >= 60s OR pending_turns >= 5)) OR periodic 15m maintenance.
     let bg_state = state.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(600));
+        let mut interval = tokio::time::interval(Duration::from_secs(20));
+        interval.tick().await;
         loop {
             interval.tick().await;
-            let idle_secs = now_epoch().saturating_sub(bg_state.last_activity_epoch.load(Ordering::Relaxed));
-            if idle_secs >= 1800 {
-                if let Ok(guard) = bg_state.store.lock() {
-                    match guard.consolidate(None, Some(&bg_state.vault_dir)) {
-                        Ok(rep) if rep.merged_duplicates + rep.superseded_conflicts + rep.promoted_global > 0 => {
-                            info!(?rep, "background consolidation completed");
+            let now = now_epoch();
+            let idle_secs = now.saturating_sub(bg_state.last_activity_epoch.load(Ordering::Relaxed));
+            let since_evolve = now.saturating_sub(bg_state.last_evolve_epoch.load(Ordering::Relaxed));
+            let dirty = bg_state.dirty.load(Ordering::Relaxed);
+            let pending = bg_state.pending_turns.load(Ordering::Relaxed);
+
+            let should_run = (dirty && (idle_secs >= 60 || pending >= 5))
+                || (idle_secs >= 900 && since_evolve >= 900);
+
+            if should_run {
+                match run_autonomous_evolve(&bg_state, None) {
+                    Ok(rep) => {
+                        if rep.merged_duplicates
+                            + rep.superseded_conflicts
+                            + rep.promoted_global
+                            + rep.auto_archived
+                            > 0
+                        {
+                            info!(?rep, "autonomous background consolidation completed");
                         }
-                        Err(e) => warn!(error = %e, "background consolidation failed"),
-                        _ => {}
                     }
+                    Err(e) => warn!(error = %e, "autonomous background consolidation failed"),
                 }
-                bg_state.touch();
             }
         }
     });
@@ -235,7 +302,23 @@ async fn get_analytics(State(st): State<DaemonState>) -> impl IntoResponse {
     let guard = st.store.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"));
     match guard {
         Ok(g) => match g.get_analytics() {
-            Ok(a) => Json(a).into_response(),
+            Ok(a) => {
+                let mut val = serde_json::to_value(a).unwrap_or_else(|_| serde_json::json!({}));
+                let last_run_at = st.last_auto_evolve_at.lock().ok().and_then(|x| x.clone());
+                let last_report = st.last_evolve_report.lock().ok().and_then(|x| x.clone());
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "auto_evolution".to_string(),
+                        serde_json::json!({
+                            "enabled": true,
+                            "mode": "autonomous",
+                            "last_run_at": last_run_at,
+                            "last_report": last_report,
+                        }),
+                    );
+                }
+                Json(val).into_response()
+            }
             Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         },
         Err(e) => e.into_response(),
@@ -403,7 +486,7 @@ async fn post_save(
     State(st): State<DaemonState>,
     Json(input): Json<SaveMemoryInput>,
 ) -> impl IntoResponse {
-    st.touch();
+    st.mark_dirty(false);
     let Ok(g) = st.store.lock() else {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
     };
@@ -435,7 +518,7 @@ async fn post_capture(
     State(st): State<DaemonState>,
     Json(input): Json<CaptureTurnInput>,
 ) -> impl IntoResponse {
-    st.touch();
+    st.mark_dirty(true);
     let Ok(g) = st.store.lock() else {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
     };
@@ -449,7 +532,7 @@ async fn post_compact_start(
     State(st): State<DaemonState>,
     Json(req): Json<CompactStartRequest>,
 ) -> impl IntoResponse {
-    st.touch();
+    st.mark_dirty(false);
     let Ok(g) = st.store.lock() else {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
     };
@@ -508,11 +591,8 @@ async fn post_evolve(
 ) -> impl IntoResponse {
     st.touch();
     let req = req_opt.map(|j| j.0).unwrap_or_default();
-    let Ok(g) = st.store.lock() else {
-        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
-    };
-    match g.consolidate(req.wing_slug.as_deref(), Some(&st.vault_dir)) {
+    match run_autonomous_evolve(&st, req.wing_slug.as_deref()) {
         Ok(rep) => Json(rep).into_response(),
-        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }

@@ -143,6 +143,9 @@ export function installLifecycleHook(
       const buf = getBuf(sid, cwd)
       if (role === 'user') {
         buf.userChunks.push(text)
+        if (text.length >= 4) {
+          track(recallCtrl.updateAmbientRecall(sid, text, cwd))
+        }
       } else if (role === 'assistant') {
         buf.assistantChunks.push(text)
       }

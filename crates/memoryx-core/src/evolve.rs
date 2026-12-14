@@ -1,3 +1,4 @@
+use chrono::Utc;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -124,6 +125,28 @@ impl MemoryStore {
             Some(w) => vec![self.resolve_wing(Some(w), None)?],
             None => self.list_wings()?.into_iter().map(|w| w.slug).collect(),
         };
+
+        // 0. Autonomous noise & stale pruning (runs before merge/promotion/brief rebuild)
+        let now = Utc::now();
+        for w in &wings {
+            for hall in [
+                Hall::Atlas,
+                Hall::Decisions,
+                Hall::Pitfalls,
+                Hall::GoldenCases,
+                Hall::Profile,
+                Hall::Episodes,
+            ] {
+                let cards = self.list_memories(Some(w), Some(hall), Some(MemoryStatus::Active), 300)?;
+                for card in cards {
+                    if is_noisy_or_stale_card(&card, now) {
+                        if self.archive_memory(&card.id).is_ok() {
+                            report.auto_archived += 1;
+                        }
+                    }
+                }
+            }
+        }
 
         // 1. Merge near-duplicates and 2. Bi-temporal conflict superseding
         for w in &wings {
@@ -321,8 +344,43 @@ fn has_revision_cue(text: &str) -> bool {
     cues.iter().any(|c| lower.contains(c))
 }
 
+fn is_noisy_or_stale_card(card: &MemoryCard, now: chrono::DateTime<Utc>) -> bool {
+    let title = card.title.trim();
+    let summary = card.summary.trim();
+    if title.ends_with('?') || title.ends_with('？') || summary.ends_with('?') || summary.ends_with('？') {
+        return true;
+    }
+    if summary.chars().count() < 10 {
+        return true;
+    }
+    let combined = format!("{title} {summary}").to_ascii_lowercase();
+    if [
+        "also check",
+        "maybe. skip;",
+        "pcbeta thread",
+        "skip; cite as evidence",
+    ]
+    .iter()
+    .any(|p| combined.contains(p))
+    {
+        return true;
+    }
+
+    if card.recall_count == 0 && card.importance < 0.72 {
+        let age_days = (now - card.updated_at).num_days();
+        if card.hall == Hall::Episodes && age_days >= 14 {
+            return true;
+        }
+        if age_days >= 60 {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Lightweight zero-API heuristic extractor for high-signal engineering lessons/decisions/cases.
-/// Strictly ignores scratchpad/questioning lines to prevent reasoning noise pollution.
+/// Supports both explicit markers and natural engineering assertions while strictly blocking reasoning noise.
 fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<String>)> {
     let mut results = Vec::new();
     let mut seen_halls: HashMap<&'static str, usize> = HashMap::new();
@@ -347,6 +405,10 @@ fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<St
             "i should ",
             "hmm",
             "okay",
+            "at ",
+            "error[e",
+            "http://",
+            "https://",
         ]
         .iter()
         .any(|p| lower.starts_with(p) || lower.contains("maybe. skip;"))
@@ -370,7 +432,19 @@ fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<St
                 "workaround:",
                 "gotcha:",
             ],
-        ) {
+        ) || (contains_any(
+            &lower,
+            &[
+                "报错", "失败", "崩溃", "失效", "卡死", "阻塞", "占用", "crash", "404", "500",
+                "undefined", "cannot read", "panic", "oom", "bug",
+            ],
+        ) && contains_any(
+            &lower,
+            &[
+                "原因是", "因为", "由于", "导致", "改为", "通过", "解决", "修复", "避免",
+                "fixed by", "resolved by", "caused by", "due to", "workaround",
+            ],
+        )) {
             Some(Hall::Pitfalls)
         } else if contains_any(
             &lower,
@@ -383,7 +457,16 @@ fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<St
                 "best practice:",
                 "reusable pattern:",
             ],
-        ) {
+        ) || (contains_any(
+            &lower,
+            &[
+                "实测有效", "稳定运行", "复用方案", "推荐方案", "零开销", "works reliably",
+                "validated pattern", "clean solution", "benchmark", "zero-cost",
+            ],
+        ) && contains_any(
+            &lower,
+            &["采用", "使用", "通过", "改为", "实现", "pattern", "using", "via"],
+        )) {
             Some(Hall::GoldenCases)
         } else if contains_any(
             &lower,
@@ -396,6 +479,13 @@ fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<St
                 "选型:",
                 "decision:",
                 "architecture decision:",
+                "架构选型",
+                "最终采用",
+                "统一使用",
+                "决定使用",
+                "迁移到",
+                "switched to",
+                "chosen over",
             ],
         ) {
             Some(Hall::Decisions)
@@ -410,6 +500,12 @@ fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<St
                 "习惯:",
                 "always prefer:",
                 "never modify:",
+                "以后都",
+                "始终使用",
+                "默认使用",
+                "不要改动",
+                "always use",
+                "never touch",
             ],
         ) {
             Some(Hall::Profile)

@@ -182,16 +182,45 @@ fn self_evolution_merges_promotes_and_syncs_vault() {
         })
         .unwrap();
 
+    // Also seed a legacy noisy question card so consolidate() proves autonomous noise archiving.
+    let noisy_card = store
+        .save_memory(SaveMemoryInput {
+            wing_slug: Some("project-a".into()),
+            cwd: None,
+            room_slug: Some("hooks".into()),
+            hall: Hall::Pitfalls,
+            title: "Also check the pcbeta thread content?".into(),
+            summary: "Also check the pcbeta thread content? It's a forum requiring login maybe. Skip; cite as evidence of a known workaround.".into(),
+            body: None,
+            keywords: None,
+            cause: None,
+            outcome: None,
+            prevention: None,
+            drawer_id: None,
+            source_host: Some("dsh".into()),
+            session_id: None,
+            importance: Some(0.85),
+            confidence: Some(0.75),
+            supersedes_id: None,
+            external_embedding: None,
+        })
+        .unwrap();
+
     let dir = tempdir().unwrap();
     let vault_dir = dir.path().join("vault");
     let report = store.consolidate(None, Some(&vault_dir)).unwrap();
+    assert!(report.auto_archived >= 1);
+    assert_eq!(
+        store.get_memory(&noisy_card.id).unwrap().unwrap().status,
+        MemoryStatus::Archived
+    );
     assert!(report.merged_duplicates >= 1);
     assert!(report.promoted_global >= 1);
     assert!(report.created_tunnels >= 2);
     assert!(vault_dir.join("INDEX.md").exists());
     assert!(vault_dir.join("global").join("pitfalls.md").exists());
 
-    // Heuristic capture_turn test: keeps explicit markers, ignores scratchpad reasoning noise
+    // Heuristic capture_turn test: auto-distills natural-language pitfalls without explicit prefixes while ignoring reasoning noise
     let cap = store
         .capture_turn(&CaptureTurnInput {
             wing_slug: Some("project-a".into()),
@@ -199,9 +228,9 @@ fn self_evolution_merges_promotes_and_syncs_vault() {
             room_slug: Some("hooks".into()),
             session_id: "s-cap".into(),
             source_host: Some("dsh".into()),
-            user_text: Some("记住：默认不要往 ~/.dsh/profiles 里乱写测试数据".into()),
+            user_text: Some("以后都默认不要往 ~/.dsh/profiles 里乱写测试数据".into()),
             assistant_text: Some(
-                "Also check the pcbeta thread content? It's a forum requiring login maybe. Skip; cite as evidence of a known workaround.\n踩坑：DSH section text 里直接放双花括号会导致模板解析报错，必须放到 variable 里。"
+                "Also check the pcbeta thread content? It's a forum requiring login maybe. Skip; cite as evidence of a known workaround.\n报错 404 的原因是旧进程占用了端口，改为启动时自动校验版本并替换旧守护进程。"
                     .into(),
             ),
             distill: Some(true),

@@ -6,7 +6,7 @@
 
 ## 直接安装到 DeepSeek Harness (DSH)
 
-### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.6`）
+### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.7`）
 
 ```bash
 # 桌面端 (desktop profile)
@@ -36,8 +36,10 @@ dsh plugin --profile desktop add link:/run/media/xiaoxin/Data/dsh/dsh-memory-x
 - **零 Python / 零外部 API Key 开箱即用**：单 Rust 二进制（内嵌 SQLite WAL + FTS5 + `jieba-rs` 中文分词 + 混合 RRF 检索 + Boa 纯 Rust JS 沙箱）。
 - **MemPalace 宫殿升级版结构**：`Wing(项目/global) → Room(模块/分支) → Hall(atlas/decisions/pitfalls/golden_cases/profile/episodes) → Drawer(不可变原文)` + 跨项目 `Tunnels`。
 - **L0 → L3 渐进式披露省 Token**：新会话或切换其他 AI 工具时自动挂载 ~400 tokens 的 L1 项目一页纸简报（含架构速览、高危踩坑、优秀案例、最近决策），告别重复 `glob/grep` 冷启动调研。
-- **专治 DSH 压缩失忆**：`agent/created` 首轮注入 + `compaction/start` 抢救 + `compaction/end` 自动重注入工作快照，同时保持 System Prompt 字节级稳定不破坏 KV-Cache。
-- **自进化闭环**：实时启发式提炼 + 空闲合并去重 + 双时态淘汰旧决策 + 跨项目踩坑自动晋升全局 + 自动镜像为人类可读的 Obsidian 风格 Markdown Vault。
+- **专治 DSH 压缩失忆 + 双轨上下文投放**：
+  - **自动注入轨**：新会话自动挂载 ~400 tokens L1 项目一页纸简报 + 每轮用户消息高置信（score >= 3.0）相关经验自动召回 + 压缩结束（`compaction/end`）自动重注入工作快照，System Prompt 模板字节恒定不破坏 KV-Cache。
+  - **Agent 按需深查轨**：Agent 可随时调用 `memory_recall` / `memory_code`（Boa JS 沙箱多跳/L3 原文深查）与 `memory_write`（结构化写入）。
+- **100% 全自动后台自进化与归档**：零人工操作，实时自动提炼自然语言踩坑/决策/最佳实践，空闲 60s 或每 5 轮自动触发去重合并、双时态淘汰、跨项目晋升、异常/低价值陈旧噪音自动归档与 Vault 同步。
 - **原生内嵌 DSH 控制台（零额外端口）**：直接嵌入 DSH **左侧边栏（MemoryX）** 与 **会话顶部标签栏（记忆中枢）**，走 DSH 同源连接代理，桌面端、Web 端与手机远程访问开箱即用。
 
 ---

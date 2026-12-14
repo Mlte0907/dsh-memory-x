@@ -334,6 +334,27 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
       script: 'return mem.search("Embedded DSH", { limit: 3 }).map(h => h.title);',
     })
     assert.equal(codeApiJson.ok, true)
+
+    // Verify per-turn ambient recall injects matching high-confidence cards not in baseText
+    await host.emit(
+      'session/event',
+      { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
+      { type: 'message/user', data: { role: 'user', text: '帮我查一下 Embedded DSH panel proxy 的用法' } },
+    )
+    let assemblyWithAmbient = { variables: {}, sections: [], contexts: [] }
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 40))
+      assemblyWithAmbient = { variables: {}, sections: [], contexts: [] }
+      await host.waterfall('system-prompt/assemble', assemblyWithAmbient, {})
+      if (String(assemblyWithAmbient.variables[VARIABLE_NAME] ?? '').includes('Auto-Recalled For Current Turn')) {
+        break
+      }
+    }
+    assert.ok(
+      String(assemblyWithAmbient.variables[VARIABLE_NAME] ?? '').includes('Embedded DSH panel proxy'),
+      'expected ambient recall to auto-inject matching turn memory',
+    )
+    assert.equal(codeApiJson.ok, true)
     assert.ok(
       Array.isArray(codeApiJson.value) &&
         codeApiJson.value.includes('Embedded DSH panel proxy'),
@@ -430,7 +451,10 @@ test('dist/client.js loads in DSH __ModuleLoader__ and registers sidebar + conve
         loadedModule = entry.factory((id) => {
           if (id === 'react') {
             return {
-              createElement: (...args) => ({ $$el: args }),
+              createElement: (type, props, ...children) =>
+                typeof type === 'function'
+                  ? type({ ...(props || {}), children })
+                  : { $$el: [type, props, ...children] },
               useState: (init) => [init, () => {}],
               useEffect: () => {},
               useCallback: (fn) => fn,
@@ -476,6 +500,10 @@ test('dist/client.js loads in DSH __ModuleLoader__ and registers sidebar + conve
     loadedModule.apply(clientCtx)
     const slotNames = registeredSlots.map((s) => s.meta.name)
     assert.deepEqual(slotNames, ['main', 'sidebar.panellist', 'conversation.view'])
+    const panelTreeJson = JSON.stringify(registeredSlots[0].component({}))
+    assert.ok(!panelTreeJson.includes('自进化整理'), 'manual evolve button should be removed')
+    assert.ok(!panelTreeJson.includes('写入新记忆'), 'manual write button should be removed')
+    assert.ok(panelTreeJson.includes('全自动进化中'), 'autonomous status pill should be present')
   } finally {
     globalThis.window = origWindow
   }
