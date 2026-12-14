@@ -42,12 +42,17 @@ function settleWithin(promise: Promise<unknown>, ms: number, signal?: AbortSigna
 }
 
 function deliverToAssembly(assembly: SystemPromptAssembly, text: string): void {
-  assembly.variables[VARIABLE_NAME] = text
-  const existing = assembly.sections.find((s) => s.name === SECTION_NAME)
-  if (existing) {
-    existing.text = SECTION_TEXT
-  } else {
-    assembly.sections.push({ name: SECTION_NAME, order: SECTION_ORDER, text: SECTION_TEXT })
+  if (!assembly || typeof assembly !== 'object') return
+  if (assembly.variables && typeof assembly.variables === 'object') {
+    assembly.variables[VARIABLE_NAME] = text
+  }
+  if (Array.isArray(assembly.sections)) {
+    const existing = assembly.sections.find((s) => s.name === SECTION_NAME)
+    if (existing) {
+      existing.text = SECTION_TEXT
+    } else {
+      assembly.sections.push({ name: SECTION_NAME, order: SECTION_ORDER, text: SECTION_TEXT })
+    }
   }
 }
 
@@ -132,16 +137,25 @@ export function installRecallHook(
       disposers.push(
         agent.ctx.on(
           'system-prompt/assemble',
-          async (assembly: SystemPromptAssembly, context?: { signal?: AbortSignal }) => {
-            if (st.pending && !st.waited && budgetMs > 0 && !context?.signal?.aborted) {
-              st.waited = true
-              await settleWithin(st.pending, budgetMs, context?.signal)
-              if (st.text.length > 0) {
+          async (
+            assembly: SystemPromptAssembly,
+            context?: { signal?: AbortSignal },
+            next?: () => Promise<SystemPromptAssembly> | SystemPromptAssembly,
+          ) => {
+            try {
+              if (st.pending && !st.waited && budgetMs > 0 && !context?.signal?.aborted) {
+                st.waited = true
+                await settleWithin(st.pending, budgetMs, context?.signal)
+                if (st.text.length > 0) {
+                  deliverToAssembly(assembly, st.text)
+                }
+              } else if (st.text.length > 0) {
                 deliverToAssembly(assembly, st.text)
               }
-            } else if (st.text.length > 0) {
-              deliverToAssembly(assembly, st.text)
+            } catch (err) {
+              logger.debug?.(`[dsh-memory-x] system-prompt/assemble warning: ${String(err)}`)
             }
+            return typeof next === 'function' ? next() : assembly
           },
         ),
       )

@@ -132,6 +132,16 @@ function createMockCordisHost(declaredInject = []) {
     }
   }
 
+  /** Mirrors Cordis waterfall hook semantics: every listener must return next() or the result becomes undefined. */
+  async function waterfall(event, initial, context) {
+    const arr = [...(listeners.get(event) ?? [])]
+    const dispatch = async (idx) => {
+      if (idx >= arr.length) return initial
+      return await arr[idx](initial, context, () => dispatch(idx + 1))
+    }
+    return await dispatch(0)
+  }
+
   async function disposeAll() {
     for (const d of effects) {
       await d()
@@ -146,6 +156,7 @@ function createMockCordisHost(declaredInject = []) {
     variables,
     sections,
     emit,
+    waterfall,
     disposeAll,
   }
 }
@@ -209,11 +220,12 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
       },
     })
 
-    const assembly = { variables: {}, sections: [] }
-    await host.emit('system-prompt/assemble', assembly, {})
-    assert.ok(assembly.variables[VARIABLE_NAME].includes('L1 Project Brief'))
-    assert.ok(assembly.variables[VARIABLE_NAME].includes('{{double_braces}}'))
-    const sec = assembly.sections.find((s) => s.name === SECTION_NAME)
+    const assembly = { variables: {}, sections: [], contexts: [] }
+    const assembled = await host.waterfall('system-prompt/assemble', assembly, {})
+    assert.ok(assembled && Array.isArray(assembled.contexts), 'waterfall must preserve assembly.contexts')
+    assert.ok(assembled.variables[VARIABLE_NAME].includes('L1 Project Brief'))
+    assert.ok(assembled.variables[VARIABLE_NAME].includes('{{double_braces}}'))
+    const sec = assembled.sections.find((s) => s.name === SECTION_NAME)
     assert.ok(sec)
     assert.equal(sec.text, SECTION_TEXT)
 
@@ -271,12 +283,13 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
     )
 
     // Wait for async snapshot refresh and verify next prompt assembly recovers working memory
-    let assemblyAfterCompact = { variables: {}, sections: [] }
+    let assemblyAfterCompact = { variables: {}, sections: [], contexts: [] }
     for (let i = 0; i < 30; i += 1) {
       await new Promise((r) => setTimeout(r, 50))
-      assemblyAfterCompact = { variables: {}, sections: [] }
-      await host.emit('system-prompt/assemble', assemblyAfterCompact, {})
-      if (String(assemblyAfterCompact.variables[VARIABLE_NAME] ?? '').includes('Session Working Memory')) {
+      assemblyAfterCompact = { variables: {}, sections: [], contexts: [] }
+      const out = await host.waterfall('system-prompt/assemble', assemblyAfterCompact, {})
+      assert.ok(out && Array.isArray(out.contexts))
+      if (String(out.variables[VARIABLE_NAME] ?? '').includes('Session Working Memory')) {
         break
       }
     }

@@ -660,12 +660,17 @@ function settleWithin(promise, ms, signal) {
   });
 }
 function deliverToAssembly(assembly, text) {
-  assembly.variables[VARIABLE_NAME] = text;
-  const existing = assembly.sections.find((s) => s.name === SECTION_NAME);
-  if (existing) {
-    existing.text = SECTION_TEXT;
-  } else {
-    assembly.sections.push({ name: SECTION_NAME, order: SECTION_ORDER, text: SECTION_TEXT });
+  if (!assembly || typeof assembly !== "object") return;
+  if (assembly.variables && typeof assembly.variables === "object") {
+    assembly.variables[VARIABLE_NAME] = text;
+  }
+  if (Array.isArray(assembly.sections)) {
+    const existing = assembly.sections.find((s) => s.name === SECTION_NAME);
+    if (existing) {
+      existing.text = SECTION_TEXT;
+    } else {
+      assembly.sections.push({ name: SECTION_NAME, order: SECTION_ORDER, text: SECTION_TEXT });
+    }
   }
 }
 function resolveSystemPrompt(agentCtx, rootCtx) {
@@ -726,16 +731,21 @@ function installRecallHook(ctx, client, config, logger) {
       disposers.push(
         agent.ctx.on(
           "system-prompt/assemble",
-          async (assembly, context) => {
-            if (st.pending && !st.waited && budgetMs > 0 && !context?.signal?.aborted) {
-              st.waited = true;
-              await settleWithin(st.pending, budgetMs, context?.signal);
-              if (st.text.length > 0) {
+          async (assembly, context, next) => {
+            try {
+              if (st.pending && !st.waited && budgetMs > 0 && !context?.signal?.aborted) {
+                st.waited = true;
+                await settleWithin(st.pending, budgetMs, context?.signal);
+                if (st.text.length > 0) {
+                  deliverToAssembly(assembly, st.text);
+                }
+              } else if (st.text.length > 0) {
                 deliverToAssembly(assembly, st.text);
               }
-            } else if (st.text.length > 0) {
-              deliverToAssembly(assembly, st.text);
+            } catch (err) {
+              logger.debug?.(`[dsh-memory-x] system-prompt/assemble warning: ${String(err)}`);
             }
+            return typeof next === "function" ? next() : assembly;
           }
         )
       );
