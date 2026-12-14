@@ -474,6 +474,15 @@ function deliverToAssembly(assembly, text) {
     assembly.sections.push({ name: SECTION_NAME, order: SECTION_ORDER, text: SECTION_TEXT });
   }
 }
+function resolveSystemPrompt(agentCtx, rootCtx) {
+  const fromGet = agentCtx.get?.("systemPrompt");
+  if (fromGet) return fromGet;
+  try {
+    if (agentCtx.systemPrompt) return agentCtx.systemPrompt;
+  } catch {
+  }
+  return rootCtx.get?.("systemPrompt") ?? rootCtx.systemPrompt;
+}
 function installRecallHook(ctx, client, config, logger) {
   const wiredAgents = /* @__PURE__ */ new WeakSet();
   const sessionStates = /* @__PURE__ */ new Map();
@@ -508,7 +517,7 @@ function installRecallHook(ctx, client, config, logger) {
     if (!sessionId) return;
     const cwd = session.header?.cwd;
     const st = startBriefRead(sessionId, cwd);
-    const sp = agent.ctx.systemPrompt;
+    const sp = resolveSystemPrompt(agent.ctx, ctx);
     if (!sp) return;
     const disposers = [];
     try {
@@ -766,14 +775,18 @@ ${CODE_MODE_DTS_COMPACT}`,
 // src/types.ts
 function getLogger(ctx, scope = "dsh-memory-x") {
   if (typeof ctx.logger === "function") {
-    return ctx.logger(scope);
+    try {
+      return ctx.logger(scope);
+    } catch {
+      return ctx.logger;
+    }
   }
   return ctx.logger;
 }
 
 // src/index.ts
 var name = "dsh-memory-x";
-var inject = [];
+var inject = ["tools", "systemPrompt"];
 var Config = z.object({
   binaryPath: z.string().description("Optional explicit path to the compiled memoryx binary.").default(""),
   port: z.number().min(1024).max(65535).description("Loopback HTTP port for MemoryX brain daemon.").default(37890),
@@ -799,16 +812,12 @@ function apply(ctx, rawConfig = {}) {
   const recallCtrl = installRecallHook(ctx, client, config, logger);
   installLifecycleHook(ctx, client, recallCtrl, config, logger);
   const toolDisposers = [];
-  let toolsRegistered = false;
-  let retryCount = 0;
-  let retryTimer;
-  const tryRegisterTools = () => {
-    if (toolsRegistered) return true;
-    if (!ctx.tools) return false;
+  const toolsSvc = ctx.get?.("tools") ?? ctx.tools;
+  if (toolsSvc) {
     const defs = buildMemoryTools(client, config);
     for (const def of defs) {
       try {
-        const dispose = ctx.tools.register(def);
+        const dispose = toolsSvc.register(def);
         if (typeof dispose === "function") {
           toolDisposers.push(dispose);
         }
@@ -818,21 +827,11 @@ function apply(ctx, rawConfig = {}) {
         );
       }
     }
-    toolsRegistered = true;
     logger.info(`[dsh-memory-x] registered ${defs.length} MemoryX tools (recall, write, code)`);
-    return true;
-  };
-  if (!tryRegisterTools()) {
-    retryTimer = setInterval(() => {
-      retryCount += 1;
-      if (tryRegisterTools() || retryCount >= 20) {
-        if (retryTimer) clearInterval(retryTimer);
-        retryTimer = void 0;
-      }
-    }, 500);
+  } else {
+    logger.warn("[dsh-memory-x] tools service unavailable; MemoryX tools were not registered");
   }
   ctx.effect(() => async () => {
-    if (retryTimer) clearInterval(retryTimer);
     for (const d of toolDisposers) {
       try {
         d();

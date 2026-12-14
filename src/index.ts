@@ -6,7 +6,7 @@ import { buildMemoryTools } from './tools.js'
 import { getLogger, type CordisContext, type MemoryXConfig } from './types.js'
 
 export const name = 'dsh-memory-x'
-export const inject: string[] = []
+export const inject = ['tools', 'systemPrompt'] as const
 
 export const Config = z.object({
   binaryPath: z
@@ -71,19 +71,14 @@ export function apply(ctx: CordisContext, rawConfig: MemoryXConfig = {}): void {
   const recallCtrl = installRecallHook(ctx, client, config, logger)
   installLifecycleHook(ctx, client, recallCtrl, config, logger)
 
-  // Register 3 native tools (`memory_recall`, `memory_write`, `memory_code`) once ctx.tools is ready.
+  // Register 3 native tools (`memory_recall`, `memory_write`, `memory_code`) via injected ctx.tools.
   const toolDisposers: Array<() => void> = []
-  let toolsRegistered = false
-  let retryCount = 0
-  let retryTimer: ReturnType<typeof setInterval> | undefined
-
-  const tryRegisterTools = () => {
-    if (toolsRegistered) return true
-    if (!ctx.tools) return false
+  const toolsSvc = ctx.get?.<typeof ctx.tools>('tools') ?? ctx.tools
+  if (toolsSvc) {
     const defs = buildMemoryTools(client, config)
     for (const def of defs) {
       try {
-        const dispose = ctx.tools.register(def)
+        const dispose = toolsSvc.register(def)
         if (typeof dispose === 'function') {
           toolDisposers.push(dispose)
         }
@@ -93,23 +88,12 @@ export function apply(ctx: CordisContext, rawConfig: MemoryXConfig = {}): void {
         )
       }
     }
-    toolsRegistered = true
     logger.info(`[dsh-memory-x] registered ${defs.length} MemoryX tools (recall, write, code)`)
-    return true
-  }
-
-  if (!tryRegisterTools()) {
-    retryTimer = setInterval(() => {
-      retryCount += 1
-      if (tryRegisterTools() || retryCount >= 20) {
-        if (retryTimer) clearInterval(retryTimer)
-        retryTimer = undefined
-      }
-    }, 500)
+  } else {
+    logger.warn('[dsh-memory-x] tools service unavailable; MemoryX tools were not registered')
   }
 
   ctx.effect(() => async () => {
-    if (retryTimer) clearInterval(retryTimer)
     for (const d of toolDisposers) {
       try {
         d()

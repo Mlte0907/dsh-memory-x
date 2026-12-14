@@ -55,6 +55,17 @@ export interface RecallController {
   refreshForCompaction(sessionId: string, cwd?: string): Promise<void>
 }
 
+function resolveSystemPrompt(agentCtx: CordisContext, rootCtx: CordisContext) {
+  const fromGet = agentCtx.get?.<CordisContext['systemPrompt']>('systemPrompt')
+  if (fromGet) return fromGet
+  try {
+    if (agentCtx.systemPrompt) return agentCtx.systemPrompt
+  } catch {
+    // Cordis child context may throw if systemPrompt is not directly injected on agent.ctx.
+  }
+  return rootCtx.get?.<CordisContext['systemPrompt']>('systemPrompt') ?? rootCtx.systemPrompt
+}
+
 export function installRecallHook(
   ctx: CordisContext,
   client: MemoryXClient,
@@ -105,7 +116,7 @@ export function installRecallHook(
     const cwd = session.header?.cwd
     const st = startBriefRead(sessionId, cwd)
 
-    const sp = agent.ctx.systemPrompt
+    const sp = resolveSystemPrompt(agent.ctx, ctx)
     if (!sp) return
 
     const disposers: Array<() => void> = []

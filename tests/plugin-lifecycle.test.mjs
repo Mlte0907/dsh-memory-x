@@ -8,6 +8,7 @@ import test from 'node:test'
 import {
   apply,
   findExistingMemoryxBinary,
+  inject,
   platformAssetName,
   SECTION_NAME,
   SECTION_TEXT,
@@ -28,56 +29,82 @@ function getFreePort() {
   })
 }
 
-function createMockCordisHost() {
+function createMockCordisHost(declaredInject = []) {
   const listeners = new Map()
   const effects = []
   const registeredTools = new Map()
   const variables = new Map()
   const sections = []
+  const allowedInject = new Set(declaredInject)
 
-  const makeCtx = () => ({
-    logger: () => ({
-      info: () => {},
-      warn: () => {},
-      debug: () => {},
-      error: () => {},
-    }),
-    tools: {
-      register(def) {
-        registeredTools.set(def.name, def)
-        return () => registeredTools.delete(def.name)
-      },
+  const toolsService = {
+    register(def) {
+      registeredTools.set(def.name, def)
+      return () => registeredTools.delete(def.name)
     },
-    systemPrompt: {
-      variable(name, provider) {
-        variables.set(name, provider)
-        return () => variables.delete(name)
-      },
-      section(def) {
-        sections.push(def)
-        return () => {
-          const i = sections.indexOf(def)
-          if (i !== -1) sections.splice(i, 1)
-        }
-      },
+  }
+  const systemPromptService = {
+    variable(name, provider) {
+      variables.set(name, provider)
+      return () => variables.delete(name)
     },
-    on(event, fn) {
-      if (!listeners.has(event)) listeners.set(event, [])
-      listeners.get(event).push(fn)
+    section(def) {
+      sections.push(def)
       return () => {
-        const arr = listeners.get(event) ?? []
-        const idx = arr.indexOf(fn)
-        if (idx !== -1) arr.splice(idx, 1)
+        const i = sections.indexOf(def)
+        if (i !== -1) sections.splice(i, 1)
       }
     },
-    effect(fn) {
-      const disposer = fn()
-      if (typeof disposer === 'function') effects.push(disposer)
-      return () => {}
-    },
-  })
+  }
 
-  const rootCtx = makeCtx()
+  const makeCtx = (enforceInject = true) => {
+    const ctx = {
+      logger: () => ({
+        info: () => {},
+        warn: () => {},
+        debug: () => {},
+        error: () => {},
+      }),
+      get(prop) {
+        if (prop === 'tools') return toolsService
+        if (prop === 'systemPrompt') return systemPromptService
+        return undefined
+      },
+      on(event, fn) {
+        if (!listeners.has(event)) listeners.set(event, [])
+        listeners.get(event).push(fn)
+        return () => {
+          const arr = listeners.get(event) ?? []
+          const idx = arr.indexOf(fn)
+          if (idx !== -1) arr.splice(idx, 1)
+        }
+      },
+      effect(fn) {
+        const disposer = fn()
+        if (typeof disposer === 'function') effects.push(disposer)
+        return () => {}
+      },
+    }
+    Object.defineProperty(ctx, 'tools', {
+      get() {
+        if (enforceInject && !allowedInject.has('tools')) {
+          throw new Error('cannot get property "tools" without inject')
+        }
+        return toolsService
+      },
+    })
+    Object.defineProperty(ctx, 'systemPrompt', {
+      get() {
+        if (enforceInject && !allowedInject.has('systemPrompt')) {
+          throw new Error('cannot get property "systemPrompt" without inject')
+        }
+        return systemPromptService
+      },
+    })
+    return ctx
+  }
+
+  const rootCtx = makeCtx(true)
 
   async function emit(event, ...args) {
     const arr = [...(listeners.get(event) ?? [])]
@@ -110,10 +137,12 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
     return
   }
 
+  assert.deepEqual([...inject], ['tools', 'systemPrompt'])
+
   const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'memoryx-e2e-'))
   const workspaceDir = mkdtempSync(path.join(os.tmpdir(), 'memoryx-ws-'))
   const port = await getFreePort()
-  const host = createMockCordisHost()
+  const host = createMockCordisHost(inject)
 
   try {
     apply(host.rootCtx, {

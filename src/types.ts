@@ -73,13 +73,18 @@ export interface CordisContext {
   logger: ((scope?: string) => LoggerLike) | LoggerLike
   tools?: ToolsService
   systemPrompt?: SystemPromptService
+  get?<T = unknown>(name: string): T | undefined
   on(event: string, listener: (...args: any[]) => unknown): () => void
   effect(fn: () => (() => void | Promise<void>) | void, label?: string): () => void
 }
 
 export function getLogger(ctx: CordisContext, scope = 'dsh-memory-x'): LoggerLike {
   if (typeof ctx.logger === 'function') {
-    return ctx.logger(scope)
+    try {
+      return ctx.logger(scope)
+    } catch {
+      return ctx.logger as unknown as LoggerLike
+    }
   }
   return ctx.logger
 }
