@@ -70,6 +70,21 @@ var HALL_META = {
   profile: { label: "\u504F\u597D\u89C4\u8303", color: "#a78bfa" },
   episodes: { label: "\u4F1A\u8BDD\u7247\u6BB5", color: "#94a3b8" }
 };
+var PLATFORM_META = {
+  dsh: { label: "DSH", color: "#38bdf8" },
+  antigravity: { label: "Antigravity", color: "#c084fc" },
+  "claude-code": { label: "Claude Code", color: "#fb923c" },
+  cursor: { label: "Cursor", color: "#34d399" },
+  codex: { label: "Codex", color: "#a3e635" },
+  "memoryx-evolve": { label: "\u81EA\u8FDB\u5316", color: "#fbbf24" },
+  "code-mode": { label: "Code Mode", color: "#22d3ee" },
+  cli: { label: "CLI", color: "#94a3b8" },
+  mcp: { label: "MCP", color: "#818cf8" }
+};
+function getPlatformMeta(host) {
+  const key = String(host || "memoryx").toLowerCase();
+  return PLATFORM_META[key] || { label: key || "MemoryX", color: "#94a3b8" };
+}
 var WING_COLORS = ["#8b5cf6", "#34d399", "#60a5fa", "#fbbf24", "#f472b6", "#22d3ee"];
 var PANEL_CSS = `
 .mx-root {
@@ -182,12 +197,11 @@ var PANEL_CSS = `
 }
 .mx-bento-bot {
   display: grid;
-  grid-template-columns: 1fr 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
 @media (max-width: 1120px) {
   .mx-bento-top { grid-template-columns: 1fr 1fr; }
-  .mx-bento-bot { grid-template-columns: 1fr 1fr; }
 }
 @media (max-width: 760px) {
   .mx-bento-top, .mx-bento-mid, .mx-bento-bot { grid-template-columns: 1fr; }
@@ -294,6 +308,54 @@ var PANEL_CSS = `
   align-items: center;
   gap: 4px;
 }
+.mx-host-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgba(127,127,127,0.28);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.mx-galaxy-wrap {
+  display: grid;
+  grid-template-columns: 1.45fr 1fr;
+  gap: 12px;
+  align-items: stretch;
+}
+@media (max-width: 980px) { .mx-galaxy-wrap { grid-template-columns: 1fr; } }
+.mx-galaxy-canvas {
+  position: relative;
+  border-radius: 12px;
+  border: 1px solid rgba(148,163,184,0.22);
+  background: radial-gradient(circle at 50% 45%, #111b33 0%, #070b14 68%, #04060c 100%);
+  overflow: hidden;
+  min-height: 490px;
+  user-select: none;
+}
+.mx-wikilink {
+  display: inline;
+  color: #a78bfa;
+  border-bottom: 1px dashed rgba(167,139,250,0.65);
+  cursor: pointer;
+  padding: 0 2px;
+  border-radius: 3px;
+}
+.mx-wikilink:hover { background: rgba(167,139,250,0.16); color: #ddd6fe; }
+.mx-link-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  border: 1px solid rgba(127,127,127,0.2);
+  background: rgba(127,127,127,0.06);
+  cursor: pointer;
+  font-size: 12px;
+}
+.mx-link-chip:hover { border-color: rgba(167,139,250,0.6); background: rgba(167,139,250,0.1); }
 .mx-pre {
   background: rgba(0,0,0,0.22);
   border: 1px solid var(--dsw-alias-border-l2, rgba(127,127,127,0.2));
@@ -571,6 +633,548 @@ function Heatmap42d(props) {
     )
   );
 }
+function PlatformBadge(props) {
+  const pm = getPlatformMeta(props.host);
+  return h(
+    "span",
+    {
+      className: "mx-host-badge",
+      style: {
+        borderColor: `${pm.color}55`,
+        color: pm.color,
+        background: `${pm.color}16`
+      }
+    },
+    h("span", { style: { width: 5, height: 5, borderRadius: "50%", background: pm.color } }),
+    pm.label
+  );
+}
+function renderWikilinkText(text, onNavigate) {
+  if (!text) return null;
+  const parts = [];
+  const re = /\[\[([^\]]+)\]\]/g;
+  let lastIdx = 0;
+  let match;
+  let keyIdx = 0;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parts.push(text.slice(lastIdx, match.index));
+    }
+    const raw = match[1];
+    const [targetRaw, aliasRaw] = raw.split("|");
+    const target = (targetRaw || "").trim();
+    const display = (aliasRaw || targetRaw || "").trim();
+    parts.push(
+      h(
+        "span",
+        {
+          key: `wl-${keyIdx++}`,
+          className: "mx-wikilink",
+          title: `\u8DF3\u8F6C\u5230\u5173\u8054\u7B14\u8BB0: ${target}`,
+          onClick: (e) => {
+            e.stopPropagation();
+            onNavigate(target);
+          }
+        },
+        `[[${display}]]`
+      )
+    );
+    lastIdx = match.index + match[0].length;
+  }
+  if (lastIdx < text.length) {
+    parts.push(text.slice(lastIdx));
+  }
+  return parts;
+}
+function ObsidianNoteInspector(props) {
+  const [showMarkdown, setShowMarkdown] = useState(false);
+  const card = props.noteDetail?.card || props.card;
+  if (!card) return null;
+  const hallMeta = HALL_META[card.hall] || { label: card.hall, color: "#94a3b8" };
+  const outgoing = Array.isArray(props.noteDetail?.outgoing_links) ? props.noteDetail.outgoing_links : [];
+  const backlinks = Array.isArray(props.noteDetail?.backlinks) ? props.noteDetail.backlinks : [];
+  const drawer = props.noteDetail?.drawer || (card.drawer_id ? props.drawerCache[card.drawer_id] : null);
+  return h(
+    "div",
+    { className: "mx-bento-card", style: { height: "100%", overflowY: "auto", maxHeight: 620 } },
+    h(
+      "div",
+      { className: "mx-card-head", style: { alignItems: "flex-start", flexWrap: "wrap" } },
+      h(
+        "div",
+        { style: { minWidth: 0, flex: 1 } },
+        h(
+          "div",
+          { className: "mx-row", style: { marginBottom: 6, gap: 6 } },
+          h(
+            "span",
+            { className: "mx-hall-tag", style: { background: `${hallMeta.color}22`, color: hallMeta.color } },
+            hallMeta.label
+          ),
+          h(PlatformBadge, { host: card.source_host }),
+          h("span", { className: "mx-pill" }, `${card.wing_slug} / ${card.room_slug}`)
+        ),
+        h("div", { style: { fontSize: 15, fontWeight: 700, lineHeight: 1.35 } }, card.title),
+        h(
+          "div",
+          { className: "mx-card-sub", style: { marginTop: 3 } },
+          `${card.id} \xB7 \u5F3A\u5EA6=${Number(card.strength ?? 1).toFixed(2)} \xB7 \u53EC\u56DE=${card.recall_count ?? 0} \xB7 ${card.status ?? "active"}`
+        )
+      ),
+      h(
+        "div",
+        { className: "mx-row", style: { gap: 6 } },
+        props.onFocusInGraph ? h(
+          "button",
+          { className: "mx-btn secondary", onClick: () => props.onFocusInGraph(card.id) },
+          "\u661F\u7CFB\u5B9A\u4F4D"
+        ) : null,
+        props.onOpenInPalace ? h(
+          "button",
+          { className: "mx-btn secondary", onClick: () => props.onOpenInPalace(card) },
+          "\u5728\u5BAB\u6BBF\u6253\u5F00"
+        ) : null,
+        props.noteDetail?.markdown ? h(
+          "button",
+          { className: "mx-btn secondary", onClick: () => setShowMarkdown(!showMarkdown) },
+          showMarkdown ? "\u6E32\u67D3\u89C6\u56FE" : "Obsidian \u6E90\u7801"
+        ) : null
+      )
+    ),
+    showMarkdown && props.noteDetail?.markdown ? h("pre", { className: "mx-pre" }, props.noteDetail.markdown) : h(
+      "div",
+      null,
+      h("div", { style: { marginBottom: 10, fontSize: 13 } }, renderWikilinkText(String(card.summary || ""), props.onNavigateTarget)),
+      card.body && card.body !== card.summary ? h("div", { className: "mx-pre", style: { marginBottom: 10, fontFamily: "inherit", whiteSpace: "pre-wrap" } }, renderWikilinkText(String(card.body), props.onNavigateTarget)) : null,
+      card.cause ? h("div", { style: { marginBottom: 6, fontSize: 12 } }, h("strong", null, "\u6839\u56E0\uFF1A"), card.cause) : null,
+      card.outcome ? h("div", { style: { marginBottom: 6, fontSize: 12 } }, h("strong", null, "\u7ED3\u679C\uFF1A"), card.outcome) : null,
+      card.prevention ? h("div", { style: { marginBottom: 8, fontSize: 12 } }, h("strong", null, "\u907F\u5751\u89C4\u5219\uFF1A"), renderWikilinkText(String(card.prevention), props.onNavigateTarget)) : null,
+      Array.isArray(card.keywords) && card.keywords.length > 0 ? h(
+        "div",
+        { className: "mx-row", style: { marginBottom: 10 } },
+        card.keywords.map((k) => h("span", { className: "mx-pill", key: k }, `#${k}`))
+      ) : null,
+      outgoing.length > 0 || backlinks.length > 0 ? h(
+        "div",
+        { style: { borderTop: "1px solid rgba(127,127,127,0.2)", paddingTop: 10, marginTop: 8, display: "grid", gap: 10 } },
+        outgoing.length > 0 ? h(
+          "div",
+          null,
+          h("div", { className: "mx-card-sub", style: { marginBottom: 5, fontWeight: 600 } }, `\u51FA\u94FE Outgoing Links (${outgoing.length})`),
+          h(
+            "div",
+            { style: { display: "grid", gap: 5 } },
+            outgoing.map(
+              (r) => h(
+                "div",
+                {
+                  key: `out-${r.id}-${r.relation}`,
+                  className: "mx-link-chip",
+                  onClick: () => props.onNavigateTarget(r.id)
+                },
+                h(
+                  "div",
+                  { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+                  h("span", { style: { color: "#a78bfa", marginRight: 6 } }, `\u2192 ${r.relation}`),
+                  r.title
+                ),
+                h(PlatformBadge, { host: r.source_host })
+              )
+            )
+          )
+        ) : null,
+        backlinks.length > 0 ? h(
+          "div",
+          null,
+          h("div", { className: "mx-card-sub", style: { marginBottom: 5, fontWeight: 600 } }, `\u53CD\u5411\u94FE\u63A5 Backlinks (${backlinks.length})`),
+          h(
+            "div",
+            { style: { display: "grid", gap: 5 } },
+            backlinks.map(
+              (r) => h(
+                "div",
+                {
+                  key: `in-${r.id}-${r.relation}`,
+                  className: "mx-link-chip",
+                  onClick: () => props.onNavigateTarget(r.id)
+                },
+                h(
+                  "div",
+                  { style: { minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } },
+                  h("span", { style: { color: "#34d399", marginRight: 6 } }, `\u2190 ${r.relation}`),
+                  r.title
+                ),
+                h(PlatformBadge, { host: r.source_host })
+              )
+            )
+          )
+        ) : null
+      ) : null,
+      card.drawer_id ? h(
+        "div",
+        { style: { borderTop: "1px solid rgba(127,127,127,0.2)", paddingTop: 10, marginTop: 10 } },
+        h(
+          "div",
+          { className: "mx-row", style: { justifyContent: "space-between", marginBottom: 6 } },
+          h("span", { className: "mx-muted" }, `L3 \u539F\u6587\u8BC1\u636E\u62BD\u5C49: ${card.drawer_id}`),
+          !drawer ? h(
+            "button",
+            {
+              className: "mx-btn secondary",
+              onClick: () => void props.onLoadDrawer(card.drawer_id)
+            },
+            "\u5C55\u5F00\u539F\u6587\u8BC1\u636E"
+          ) : null
+        ),
+        drawer ? h("pre", { className: "mx-pre" }, drawer.content) : null
+      ) : null
+    )
+  );
+}
+function hashStr(s) {
+  let h2 = 2166136261;
+  for (let i = 0; i < s.length; i += 1) {
+    h2 ^= s.charCodeAt(i);
+    h2 = Math.imul(h2, 16777619);
+  }
+  return Math.abs(h2);
+}
+function computeGalaxyLayout(nodes, edges) {
+  const W = 800;
+  const H = 520;
+  const cx = W / 2;
+  const cy = H / 2;
+  const pos = {};
+  const wingList = [...new Set(nodes.map((n) => String(n.wing_slug || "global")))];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const n = nodes[i];
+    const wIdx = Math.max(0, wingList.indexOf(String(n.wing_slug || "global")));
+    const wingAngle = wIdx / Math.max(1, wingList.length) * Math.PI * 2;
+    const seed = hashStr(String(n.id || i));
+    const localAngle = seed % 360 * Math.PI / 180;
+    const clusterR = wingList.length <= 1 ? 0 : 115;
+    const spread = 55 + seed % 85;
+    pos[n.id] = {
+      x: cx + Math.cos(wingAngle) * clusterR + Math.cos(localAngle) * spread,
+      y: cy + Math.sin(wingAngle) * (clusterR * 0.72) + Math.sin(localAngle) * (spread * 0.72),
+      vx: 0,
+      vy: 0
+    };
+  }
+  for (let iter = 0; iter < 38; iter += 1) {
+    const damp = 0.82 - iter * 8e-3;
+    for (let i = 0; i < nodes.length; i += 1) {
+      const a = pos[nodes[i].id];
+      for (let j = i + 1; j < nodes.length; j += 1) {
+        const b = pos[nodes[j].id];
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        const d2 = dx * dx + dy * dy + 64;
+        const d = Math.sqrt(d2);
+        const f = 2100 / d2;
+        dx = dx / d * f;
+        dy = dy / d * f;
+        a.vx += dx;
+        a.vy += dy;
+        b.vx -= dx;
+        b.vy -= dy;
+      }
+      a.vx += (cx - a.x) * 0.015;
+      a.vy += (cy - a.y) * 0.015;
+    }
+    for (const e of edges) {
+      const a = pos[e.source];
+      const b = pos[e.target];
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+      const w = Number(e.weight ?? 0.6);
+      const targetLen = w >= 0.9 ? 76 : 108;
+      const f = (dist - targetLen) * 0.045 * w;
+      const fx = dx / dist * f;
+      const fy = dy / dist * f;
+      a.vx += fx;
+      a.vy += fy;
+      b.vx -= fx;
+      b.vy -= fy;
+    }
+    for (const n of nodes) {
+      const p = pos[n.id];
+      p.x = Math.max(44, Math.min(W - 44, p.x + p.vx * 0.65));
+      p.y = Math.max(42, Math.min(H - 42, p.y + p.vy * 0.65));
+      p.vx *= damp;
+      p.vy *= damp;
+    }
+  }
+  const out = {};
+  for (const n of nodes) {
+    out[n.id] = { x: pos[n.id].x, y: pos[n.id].y };
+  }
+  return out;
+}
+var STARFIELD = Array.from({ length: 34 }, (_, idx) => ({
+  x: (idx * 197 + 43) % 780 + 10,
+  y: (idx * 313 + 71) % 500 + 10,
+  r: idx % 5 === 0 ? 1.4 : 0.85,
+  op: 0.16 + idx * 17 % 25 / 100
+}));
+function GalaxyGraphView(props) {
+  const [colorBy, setColorBy] = useState("hall");
+  const [hoverId, setHoverId] = useState("");
+  const [searchTerm, setSearchTerm] = useState("");
+  const [zoom, setZoom] = useState(1);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [dragStart, setDragStart] = useState(null);
+  const nodes = Array.isArray(props.graph?.nodes) ? props.graph.nodes : [];
+  const edges = Array.isArray(props.graph?.edges) ? props.graph.edges : [];
+  const platforms = Array.isArray(props.graph?.platforms) ? props.graph.platforms : [];
+  const layout = computeGalaxyLayout(nodes, edges);
+  const activeId = props.selectedNodeId || nodes[0]?.id || "";
+  const focusId = hoverId || activeId;
+  const neighborSet = /* @__PURE__ */ new Set();
+  if (focusId) {
+    neighborSet.add(focusId);
+    for (const e of edges) {
+      if (e.source === focusId) neighborSet.add(e.target);
+      if (e.target === focusId) neighborSet.add(e.source);
+    }
+  }
+  const q = searchTerm.trim().toLowerCase();
+  const activeNode = nodes.find((n) => n.id === activeId) || null;
+  const activeDetail = activeNode ? props.noteCache[activeNode.id] : void 0;
+  const navigateTarget = (targetOrId) => {
+    const clean = targetOrId.trim().toLowerCase();
+    const match = nodes.find(
+      (n) => String(n.id).toLowerCase() === clean || String(n.title).toLowerCase() === clean
+    );
+    if (match) {
+      props.onSelectNode(match.id);
+    } else if (targetOrId.startsWith("mem_")) {
+      props.onSelectNode(targetOrId);
+    }
+  };
+  const colorOf = (n) => colorBy === "platform" ? getPlatformMeta(n.source_host).color : HALL_META[n.hall]?.color ?? "#94a3b8";
+  const legendItems = colorBy === "platform" ? Object.entries(PLATFORM_META).slice(0, 6).map(([k, v]) => [k, v.label, v.color]) : Object.entries(HALL_META).map(([k, v]) => [k, v.label, v.color]);
+  return h(
+    "div",
+    null,
+    h(
+      "div",
+      { className: "mx-row", style: { justifyContent: "space-between", marginBottom: 12 } },
+      h(
+        "div",
+        { className: "mx-row" },
+        h(
+          "select",
+          {
+            className: "mx-select",
+            value: props.wingFilter,
+            onChange: (e) => props.onWingFilterChange(e.target.value)
+          },
+          h("option", { value: "" }, "\u5168\u90E8\u661F\u57DF (All Wings)"),
+          props.wings.map((w) => h("option", { key: w.slug, value: w.slug }, `${w.name} (${w.slug})`))
+        ),
+        h(
+          "select",
+          {
+            className: "mx-select",
+            value: props.hostFilter,
+            onChange: (e) => props.onHostFilterChange(e.target.value)
+          },
+          h("option", { value: "" }, "\u5168\u90E8 Agent \u5E73\u53F0"),
+          platforms.map((p) => h("option", { key: p, value: p }, getPlatformMeta(p).label))
+        ),
+        h(
+          "div",
+          { className: "mx-seg" },
+          [
+            ["hall", "\u6309\u5C55\u5385\u7740\u8272"],
+            ["platform", "\u6309 Agent \u5E73\u53F0\u7740\u8272"]
+          ].map(
+            ([id, lbl]) => h(
+              "button",
+              {
+                key: id,
+                className: `mx-seg-btn ${colorBy === id ? "active" : ""}`,
+                onClick: () => setColorBy(id)
+              },
+              lbl
+            )
+          )
+        ),
+        h("input", {
+          className: "mx-input",
+          placeholder: "\u9AD8\u4EAE\u6052\u661F\u8282\u70B9...",
+          value: searchTerm,
+          onChange: (e) => setSearchTerm(e.target.value)
+        })
+      ),
+      h(
+        "div",
+        { className: "mx-row", style: { gap: 6 } },
+        h("span", { className: "mx-pill" }, `${nodes.length} \u6052\u661F \xB7 ${edges.length} \u5F15\u529B\u7EBF`),
+        h("button", { className: "mx-btn secondary", onClick: () => setZoom((z) => Math.min(2.6, z + 0.25)) }, "+"),
+        h("button", { className: "mx-btn secondary", onClick: () => setZoom((z) => Math.max(0.5, z - 0.25)) }, "-"),
+        h(
+          "button",
+          {
+            className: "mx-btn secondary",
+            onClick: () => {
+              setZoom(1);
+              setPan({ x: 0, y: 0 });
+            }
+          },
+          "\u91CD\u7F6E\u89C6\u89D2"
+        ),
+        h("button", { className: "mx-btn secondary", disabled: props.loading, onClick: props.onRefresh }, "\u540C\u6B65\u661F\u56FE")
+      )
+    ),
+    nodes.length === 0 ? h("div", { className: "mx-bento-card mx-muted" }, "\u5F53\u524D\u7B5B\u9009\u6761\u4EF6\u4E0B\u6682\u65E0\u8BB0\u5FC6\u6052\u661F\uFF0C\u5207\u6362\u5230\u300C\u5168\u90E8\u661F\u57DF\u300D\u6216\u5728\u5BF9\u8BDD\u4E2D\u4EA7\u751F\u65B0\u8BB0\u5FC6\u540E\u5C06\u81EA\u52A8\u751F\u6210\u661F\u7CFB\u56FE\u8C31\u3002") : h(
+      "div",
+      { className: "mx-galaxy-wrap" },
+      h(
+        "div",
+        {
+          className: "mx-galaxy-canvas",
+          onMouseDown: (e) => setDragStart({ x: e.clientX, y: e.clientY, px: pan.x, py: pan.y }),
+          onMouseMove: (e) => {
+            if (!dragStart) return;
+            setPan({ x: dragStart.px + (e.clientX - dragStart.x), y: dragStart.py + (e.clientY - dragStart.y) });
+          },
+          onMouseUp: () => setDragStart(null),
+          onMouseLeave: () => setDragStart(null),
+          onWheel: (e) => {
+            e.preventDefault();
+            const delta = e.deltaY < 0 ? 0.12 : -0.12;
+            setZoom((z) => Math.max(0.5, Math.min(2.6, Number((z + delta).toFixed(2)))));
+          }
+        },
+        h(
+          "svg",
+          { viewBox: "0 0 800 520", style: { width: "100%", height: "100%", display: "block", cursor: dragStart ? "grabbing" : "grab" } },
+          h(
+            "defs",
+            null,
+            h(
+              "filter",
+              { id: "mx-glow", x: "-40%", y: "-40%", width: "180%", height: "180%" },
+              h("feGaussianBlur", { stdDeviation: 3, result: "blur" }),
+              h("feMerge", null, h("feMergeNode", { in: "blur" }), h("feMergeNode", { in: "SourceGraphic" }))
+            )
+          ),
+          STARFIELD.map(
+            (s, idx) => h("circle", { key: `sf-${idx}`, cx: s.x, cy: s.y, r: s.r, fill: "#cbd5e1", opacity: s.op })
+          ),
+          h(
+            "g",
+            {
+              transform: `translate(${400 + pan.x}, ${260 + pan.y}) scale(${zoom}) translate(-400, -260)`
+            },
+            edges.map((e, idx) => {
+              const p1 = layout[e.source];
+              const p2 = layout[e.target];
+              if (!p1 || !p2) return null;
+              const isConnected = focusId && (e.source === focusId || e.target === focusId);
+              const stroke = e.relation === "supersedes" ? "#fbbf24" : e.relation === "similar_pitfall" || e.relation === "reusable_pattern" ? "#38bdf8" : e.relation === "related" ? "#a78bfa" : "#64748b";
+              const opacity = hoverId ? isConnected ? 0.92 : 0.1 : isConnected ? 0.85 : e.weight >= 0.9 ? 0.48 : 0.22;
+              return h("line", {
+                key: `ed-${idx}`,
+                x1: p1.x,
+                y1: p1.y,
+                x2: p2.x,
+                y2: p2.y,
+                stroke,
+                strokeWidth: isConnected ? 1.9 : e.weight >= 0.9 ? 1.2 : 0.8,
+                strokeDasharray: e.relation === "supersedes" || e.weight < 0.6 ? "3 3" : void 0,
+                opacity
+              });
+            }),
+            nodes.map((n) => {
+              const p = layout[n.id];
+              if (!p) return null;
+              const col = colorOf(n);
+              const isSel = n.id === activeId;
+              const isHover = n.id === hoverId;
+              const isMatch = q ? String(n.title || "").toLowerCase().includes(q) : true;
+              const inNeighborhood = !hoverId || neighborSet.has(n.id);
+              const op = !isMatch ? 0.16 : inNeighborhood ? 1 : 0.24;
+              const radius = Math.min(14, 5 + Math.sqrt((n.degree ?? 0) + 1) * 1.7 + Number(n.importance ?? 0.7) * 2.4);
+              const showLabel = isSel || isHover || q && isMatch || (n.degree ?? 0) >= 2 || nodes.length <= 16;
+              return h(
+                "g",
+                {
+                  key: n.id,
+                  transform: `translate(${p.x}, ${p.y})`,
+                  style: { cursor: "pointer", opacity: op },
+                  onMouseEnter: () => setHoverId(n.id),
+                  onMouseLeave: () => setHoverId(""),
+                  onClick: (ev) => {
+                    ev.stopPropagation();
+                    props.onSelectNode(n.id);
+                  }
+                },
+                isSel || isHover ? h("circle", { r: radius + 6, fill: col, opacity: 0.22, filter: "url(#mx-glow)" }) : null,
+                h("circle", {
+                  r: radius,
+                  fill: col,
+                  stroke: isSel ? "#ffffff" : "rgba(15,23,42,0.85)",
+                  strokeWidth: isSel ? 2.2 : 1.2
+                }),
+                showLabel ? h(
+                  "text",
+                  {
+                    y: radius + 12,
+                    textAnchor: "middle",
+                    fontSize: isSel || isHover ? 11 : 9.5,
+                    fontWeight: isSel ? 700 : 500,
+                    fill: isSel ? "#f8fafc" : "#cbd5e1",
+                    style: { pointerEvents: "none", textShadow: "0 1px 3px #020617" }
+                  },
+                  String(n.title || "").slice(0, 22)
+                ) : null
+              );
+            })
+          )
+        ),
+        h(
+          "div",
+          {
+            style: {
+              position: "absolute",
+              left: 10,
+              bottom: 10,
+              display: "flex",
+              flexWrap: "wrap",
+              gap: 6,
+              padding: "5px 8px",
+              borderRadius: 8,
+              background: "rgba(2,6,23,0.72)",
+              border: "1px solid rgba(148,163,184,0.2)",
+              pointerEvents: "none"
+            }
+          },
+          legendItems.map(
+            ([k, lbl, col]) => h(
+              "span",
+              { key: String(k), style: { display: "inline-flex", alignItems: "center", gap: 4, fontSize: 10, color: "#cbd5e1" } },
+              h("span", { style: { width: 7, height: 7, borderRadius: "50%", background: String(col) } }),
+              String(lbl)
+            )
+          )
+        )
+      ),
+      activeNode ? h(ObsidianNoteInspector, {
+        card: activeNode,
+        noteDetail: activeDetail,
+        drawerCache: props.drawerCache,
+        onLoadDrawer: props.onLoadDrawer,
+        onNavigateTarget: navigateTarget,
+        onOpenInPalace: props.onOpenInPalace
+      }) : h("div", { className: "mx-bento-card mx-muted" }, "\u70B9\u51FB\u661F\u56FE\u4E2D\u7684\u4EFB\u610F\u6052\u661F\u5373\u53EF\u9884\u89C8\u53CC\u94FE\u7B14\u8BB0\u4E0E\u6765\u6E90\u5E73\u53F0\u3002")
+    )
+  );
+}
 function MemoryXPanel(props) {
   const [view, setView] = useState("overview");
   const [analytics, setAnalytics] = useState(null);
@@ -579,8 +1183,15 @@ function MemoryXPanel(props) {
   const [brief, setBrief] = useState(null);
   const [memories, setMemories] = useState([]);
   const [hallFilter, setHallFilter] = useState("");
+  const [hostFilter, setHostFilter] = useState("");
   const [memSearch, setMemSearch] = useState("");
   const [selectedCardId, setSelectedCardId] = useState("");
+  const [graphData, setGraphData] = useState(null);
+  const [graphLoading, setGraphLoading] = useState(false);
+  const [graphWingFilter, setGraphWingFilter] = useState("");
+  const [graphHostFilter, setGraphHostFilter] = useState("");
+  const [selectedGraphNodeId, setSelectedGraphNodeId] = useState("");
+  const [noteCache, setNoteCache] = useState({});
   const [drawerCache, setDrawerCache] = useState({});
   const [setupInfo, setSetupInfo] = useState(null);
   const [barMetric, setBarMetric] = useState("tokens");
@@ -644,6 +1255,45 @@ function MemoryXPanel(props) {
     },
     [activeCwd, hallFilter, selectedCardId, selectedWing]
   );
+  const loadNote = useCallback(
+    async (id) => {
+      if (!id || noteCache[id]) return;
+      try {
+        const res = await fetchJson(`${BASE}/note?id=${encodeURIComponent(id)}`);
+        if (res?.note) {
+          setNoteCache((prev) => ({ ...prev, [id]: res.note }));
+        }
+      } catch {
+      }
+    },
+    [noteCache]
+  );
+  const loadGraph = useCallback(
+    async (wingOvr, hostOvr) => {
+      setGraphLoading(true);
+      try {
+        const q = new URLSearchParams({ limit: "160" });
+        const w = wingOvr !== void 0 ? wingOvr : graphWingFilter;
+        const ho = hostOvr !== void 0 ? hostOvr : graphHostFilter;
+        if (w) q.set("wing", w);
+        if (ho) q.set("host", ho);
+        const res = await fetchJson(`${BASE}/graph?${q.toString()}`);
+        const g = res?.graph;
+        setGraphData(g);
+        const nodes = Array.isArray(g?.nodes) ? g.nodes : [];
+        if (nodes.length > 0 && !nodes.some((n) => n.id === selectedGraphNodeId)) {
+          const top = [...nodes].sort((a, b) => (b.degree ?? 0) - (a.degree ?? 0))[0];
+          setSelectedGraphNodeId(top.id);
+          void loadNote(top.id);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        setGraphLoading(false);
+      }
+    },
+    [graphHostFilter, graphWingFilter, loadNote, selectedGraphNodeId]
+  );
   useEffect(() => {
     void loadAll();
   }, [hallFilter]);
@@ -652,7 +1302,20 @@ function MemoryXPanel(props) {
       fetchJson(`${BASE}/setup`).then((res) => setSetupInfo(res)).catch(() => {
       });
     }
-  }, [view, setupInfo]);
+    if (view === "graph" && !graphData) {
+      void loadGraph();
+    }
+  }, [view, setupInfo, graphData]);
+  useEffect(() => {
+    if (view === "palace" && selectedCardId) {
+      void loadNote(selectedCardId);
+    }
+  }, [view, selectedCardId]);
+  useEffect(() => {
+    if (view === "graph" && selectedGraphNodeId) {
+      void loadNote(selectedGraphNodeId);
+    }
+  }, [view, selectedGraphNodeId]);
   const onWingSelect = (wing, jumpToPalace = false) => {
     setSelectedWing(wing);
     if (jumpToPalace) setView("palace");
@@ -711,12 +1374,35 @@ function MemoryXPanel(props) {
   const health = analytics?.health || { active_fresh: 0, active_reinforced: 0, superseded: 0, archived: 0 };
   const topKeywords = Array.isArray(analytics?.top_keywords) ? analytics.top_keywords : [];
   const recentTunnels = Array.isArray(analytics?.recent_tunnels) ? analytics.recent_tunnels : [];
+  const platformBreakdown = Array.isArray(analytics?.platform_breakdown) ? analytics.platform_breakdown : [];
+  const availableHosts = [.../* @__PURE__ */ new Set([
+    ...platformBreakdown.map((p) => p.host),
+    ...memories.map((m) => String(m.source_host || "")).filter(Boolean)
+  ])];
   const filteredMemories = memories.filter((m) => {
+    if (hostFilter && String(m.source_host || "").toLowerCase() !== hostFilter) return false;
     if (!memSearch.trim()) return true;
     const q = memSearch.toLowerCase();
-    return String(m.title || "").toLowerCase().includes(q) || String(m.summary || "").toLowerCase().includes(q) || Array.isArray(m.keywords) && m.keywords.some((k) => k.toLowerCase().includes(q));
+    return String(m.title || "").toLowerCase().includes(q) || String(m.summary || "").toLowerCase().includes(q) || String(m.source_host || "").toLowerCase().includes(q) || Array.isArray(m.keywords) && m.keywords.some((k) => k.toLowerCase().includes(q));
   });
   const activeCard = filteredMemories.find((m) => m.id === selectedCardId) || filteredMemories[0] || null;
+  const activeNoteDetail = activeCard ? noteCache[activeCard.id] : void 0;
+  const navigateInPalace = (targetOrId) => {
+    const clean = targetOrId.trim().toLowerCase();
+    const match = memories.find(
+      (m) => String(m.id).toLowerCase() === clean || String(m.title).toLowerCase() === clean
+    );
+    if (match) {
+      setHostFilter("");
+      setSelectedCardId(match.id);
+      void loadNote(match.id);
+    } else {
+      setSelectedGraphNodeId(targetOrId);
+      setView("graph");
+      void loadGraph("", "");
+      void loadNote(targetOrId);
+    }
+  };
   return h(
     "div",
     { className: "mx-root" },
@@ -747,7 +1433,8 @@ function MemoryXPanel(props) {
           { className: "mx-seg" },
           [
             ["overview", "\u603B\u89C8\u4EEA\u8868\u76D8"],
-            ["palace", `\u8BB0\u5FC6\u5BAB\u6BBF (${memories.length})`],
+            ["graph", "\u661F\u7CFB\u56FE\u8C31"],
+            ["palace", `\u7B14\u8BB0\u4E0E\u5BAB\u6BBF (${memories.length})`],
             ["brief", "L1 \u7B80\u62A5"],
             ["search", "\u68C0\u7D22 & Code Mode"],
             ["setup", "\u591A\u5BBF\u4E3B\u63A5\u5165"]
@@ -1063,6 +1750,53 @@ function MemoryXPanel(props) {
           h(
             "div",
             { className: "mx-card-head" },
+            h("span", { className: "mx-card-title" }, "\u6765\u6E90 Agent \u5E73\u53F0"),
+            h("span", { className: "mx-card-sub" }, `${platformBreakdown.length} \u4E2A\u5BBF\u4E3B`)
+          ),
+          platformBreakdown.length === 0 ? h("div", { className: "mx-muted" }, "\u6765\u81EA DSH / Antigravity / Claude Code / Cursor \u7684\u8BB0\u5FC6\u4F1A\u81EA\u52A8\u6807\u6CE8\u6765\u6E90\u5E73\u53F0\u3002") : h(
+            "div",
+            { className: "mx-dist-list" },
+            (() => {
+              const maxP = Math.max(1, ...platformBreakdown.map((p) => p.memories_count + p.drawers_count));
+              return platformBreakdown.slice(0, 6).map((p) => {
+                const pm = getPlatformMeta(p.host);
+                const tot = p.memories_count + p.drawers_count;
+                return h(
+                  "div",
+                  {
+                    className: "mx-dist-row",
+                    key: p.host,
+                    onClick: () => {
+                      setGraphHostFilter(p.host);
+                      setView("graph");
+                      void loadGraph(graphWingFilter, p.host);
+                    }
+                  },
+                  h(
+                    "div",
+                    { className: "mx-dist-top" },
+                    h(PlatformBadge, { host: p.host }),
+                    h("span", { className: "mx-muted" }, `${p.memories_count} \u5361 \xB7 ${p.drawers_count} \u62BD\u5C49`)
+                  ),
+                  h(
+                    "div",
+                    { className: "mx-bar-track" },
+                    h("div", {
+                      className: "mx-bar-fill",
+                      style: { width: `${Math.max(4, tot / maxP * 100)}%`, background: pm.color }
+                    })
+                  )
+                );
+              });
+            })()
+          )
+        ),
+        h(
+          "div",
+          { className: "mx-bento-card" },
+          h(
+            "div",
+            { className: "mx-card-head" },
             h("span", { className: "mx-card-title" }, "\u9AD8\u9891\u6982\u5FF5\u8BCD"),
             h("span", { className: "mx-card-sub" }, `${topKeywords.length} \u4E2A\u6807\u7B7E`)
           ),
@@ -1128,7 +1862,40 @@ function MemoryXPanel(props) {
         )
       )
     ) : null,
-    // VIEW 2: Master-Detail Palace Explorer
+    // VIEW 1.5: Obsidian Galaxy Knowledge Graph
+    view === "graph" ? h(GalaxyGraphView, {
+      graph: graphData,
+      loading: graphLoading,
+      wingFilter: graphWingFilter,
+      hostFilter: graphHostFilter,
+      wings,
+      selectedNodeId: selectedGraphNodeId,
+      noteCache,
+      drawerCache,
+      onWingFilterChange: (w) => {
+        setGraphWingFilter(w);
+        void loadGraph(w, graphHostFilter);
+      },
+      onHostFilterChange: (ho) => {
+        setGraphHostFilter(ho);
+        void loadGraph(graphWingFilter, ho);
+      },
+      onSelectNode: (id) => {
+        setSelectedGraphNodeId(id);
+        void loadNote(id);
+      },
+      onLoadDrawer,
+      onOpenInPalace: (card) => {
+        setSelectedWing(card.wing_slug || "");
+        setHostFilter("");
+        setSelectedCardId(card.id);
+        setView("palace");
+        void loadAll(card.wing_slug || "");
+        void loadNote(card.id);
+      },
+      onRefresh: () => void loadGraph()
+    }) : null,
+    // VIEW 2: Master-Detail Obsidian Notes & Palace Explorer
     view === "palace" ? h(
       "div",
       null,
@@ -1153,9 +1920,19 @@ function MemoryXPanel(props) {
               )
             )
           ),
+          h(
+            "select",
+            {
+              className: "mx-select",
+              value: hostFilter,
+              onChange: (e) => setHostFilter(e.target.value)
+            },
+            h("option", { value: "" }, "\u5168\u90E8\u6765\u6E90\u5E73\u53F0"),
+            availableHosts.map((ho) => h("option", { key: ho, value: ho }, getPlatformMeta(ho).label))
+          ),
           h("input", {
             className: "mx-input",
-            placeholder: "\u7B5B\u9009\u6807\u9898 / \u5173\u952E\u8BCD...",
+            placeholder: "\u7B5B\u9009\u6807\u9898 / \u5173\u952E\u8BCD / \u5E73\u53F0...",
             value: memSearch,
             onChange: (e) => setMemSearch(e.target.value)
           })
@@ -1163,7 +1940,7 @@ function MemoryXPanel(props) {
         h(
           "span",
           { className: "mx-card-sub" },
-          "\u7531\u540E\u53F0\u81EA\u4E3B\u84B8\u998F\u4E0E\u81EA\u52A8\u5F52\u6863\u7EF4\u62A4\uFF08\u53EA\u8BFB\u89C2\u6D4B\u89C6\u56FE\uFF09"
+          "\u652F\u6301 [[\u53CC\u94FE]] \u4E0E\u53CD\u5411\u94FE\u63A5\uFF0C\u5168\u81EA\u52A8\u84B8\u998F\u5F52\u6863\u5E76\u540C\u6B65\u81F3 Obsidian Vault"
         )
       ),
       h(
@@ -1172,7 +1949,7 @@ function MemoryXPanel(props) {
         h(
           "div",
           null,
-          filteredMemories.length === 0 ? h("div", { className: "mx-bento-card mx-muted" }, "\u5F53\u524D\u8FC7\u6EE4\u6761\u4EF6\u4E0B\u6682\u65E0\u8BB0\u5FC6\u5361\u7247\u3002") : filteredMemories.map((m) => {
+          filteredMemories.length === 0 ? h("div", { className: "mx-bento-card mx-muted" }, "\u5F53\u524D\u8FC7\u6EE4\u6761\u4EF6\u4E0B\u6682\u65E0\u8BB0\u5FC6\u7B14\u8BB0\u3002") : filteredMemories.map((m) => {
             const meta = HALL_META[m.hall] || { label: m.hall, color: "#94a3b8" };
             const isSel = activeCard?.id === m.id;
             return h(
@@ -1180,15 +1957,23 @@ function MemoryXPanel(props) {
               {
                 key: m.id,
                 className: `mx-list-item ${isSel ? "selected" : ""}`,
-                onClick: () => setSelectedCardId(m.id)
+                onClick: () => {
+                  setSelectedCardId(m.id);
+                  void loadNote(m.id);
+                }
               },
               h(
                 "div",
                 { className: "mx-row", style: { justifyContent: "space-between", marginBottom: 4 } },
                 h(
-                  "span",
-                  { className: "mx-hall-tag", style: { background: `${meta.color}22`, color: meta.color } },
-                  meta.label
+                  "div",
+                  { className: "mx-row", style: { gap: 5 } },
+                  h(
+                    "span",
+                    { className: "mx-hall-tag", style: { background: `${meta.color}22`, color: meta.color } },
+                    meta.label
+                  ),
+                  h(PlatformBadge, { host: m.source_host })
                 ),
                 h("span", { className: "mx-muted" }, `${m.room_slug} \xB7 \u53EC\u56DE ${m.recall_count}`)
               ),
@@ -1197,57 +1982,21 @@ function MemoryXPanel(props) {
             );
           })
         ),
-        activeCard ? h(
-          "div",
-          { className: "mx-bento-card" },
-          h(
-            "div",
-            { className: "mx-card-head" },
-            h(
-              "div",
-              null,
-              h("div", { style: { fontSize: 15, fontWeight: 700 } }, activeCard.title),
-              h(
-                "div",
-                { className: "mx-card-sub" },
-                `${activeCard.id} \xB7 Wing=${activeCard.wing_slug} \xB7 Room=${activeCard.room_slug} \xB7 \u5F3A\u5EA6=${Number(activeCard.strength ?? 1).toFixed(2)}`
-              )
-            ),
-            h(
-              "span",
-              { className: "mx-pill" },
-              `\u53EC\u56DE ${activeCard.recall_count ?? 0} \u6B21 \xB7 ${activeCard.status ?? "active"}`
-            )
-          ),
-          h("div", { style: { marginBottom: 10 } }, activeCard.summary),
-          activeCard.body && activeCard.body !== activeCard.summary ? h("pre", { className: "mx-pre", style: { marginBottom: 10 } }, activeCard.body) : null,
-          activeCard.cause ? h("div", { style: { marginBottom: 6 } }, h("strong", null, "\u6839\u56E0\uFF1A"), activeCard.cause) : null,
-          activeCard.outcome ? h("div", { style: { marginBottom: 6 } }, h("strong", null, "\u7ED3\u679C\uFF1A"), activeCard.outcome) : null,
-          activeCard.prevention ? h("div", { style: { marginBottom: 8 } }, h("strong", null, "\u907F\u5751\u89C4\u5219\uFF1A"), activeCard.prevention) : null,
-          Array.isArray(activeCard.keywords) && activeCard.keywords.length > 0 ? h(
-            "div",
-            { className: "mx-row", style: { marginBottom: 10 } },
-            activeCard.keywords.map((k) => h("span", { className: "mx-pill", key: k }, `#${k}`))
-          ) : null,
-          activeCard.drawer_id ? h(
-            "div",
-            { style: { borderTop: "1px solid rgba(127,127,127,0.2)", paddingTop: 10, marginTop: 6 } },
-            h(
-              "div",
-              { className: "mx-row", style: { justifyContent: "space-between", marginBottom: 6 } },
-              h("span", { className: "mx-muted" }, `L3 \u539F\u6587\u8BC1\u636E\u62BD\u5C49: ${activeCard.drawer_id}`),
-              !drawerCache[activeCard.drawer_id] ? h(
-                "button",
-                {
-                  className: "mx-btn secondary",
-                  onClick: () => void onLoadDrawer(activeCard.drawer_id)
-                },
-                "\u5C55\u5F00\u539F\u6587\u8BC1\u636E"
-              ) : null
-            ),
-            drawerCache[activeCard.drawer_id] ? h("pre", { className: "mx-pre" }, drawerCache[activeCard.drawer_id].content) : null
-          ) : null
-        ) : h("div", { className: "mx-bento-card mx-muted" }, "\u5DE6\u4FA7\u9009\u62E9\u4E00\u5F20\u8BB0\u5FC6\u5361\u7247\u5373\u53EF\u67E5\u770B\u56E0\u679C\u8BE6\u60C5\u3001\u539F\u6587\u8BC1\u636E\u4E0E\u7BA1\u7406\u64CD\u4F5C\u3002")
+        activeCard ? h(ObsidianNoteInspector, {
+          card: activeCard,
+          noteDetail: activeNoteDetail,
+          drawerCache,
+          onLoadDrawer,
+          onNavigateTarget: navigateInPalace,
+          onFocusInGraph: (cardId) => {
+            setGraphWingFilter("");
+            setGraphHostFilter("");
+            setSelectedGraphNodeId(cardId);
+            setView("graph");
+            void loadGraph("", "");
+            void loadNote(cardId);
+          }
+        }) : h("div", { className: "mx-bento-card mx-muted" }, "\u5DE6\u4FA7\u9009\u62E9\u4E00\u5F20\u8BB0\u5FC6\u7B14\u8BB0\u5373\u53EF\u67E5\u770B\u53CC\u94FE\u51FA\u94FE/\u53CD\u5411\u94FE\u63A5\u3001\u6765\u6E90\u5E73\u53F0\u4E0E Obsidian \u6E90\u7801\u3002")
       )
     ) : null,
     // VIEW 3: L1 Brief
@@ -1364,10 +2113,10 @@ function MemoryXPanel(props) {
       "div",
       { className: "mx-bento-mid" },
       [
+        ["Antigravity (~/.gemini/config/mcp_config.json)", "antigravity", setupInfo?.antigravity || "\u52A0\u8F7D\u4E2D..."],
         ["Claude Code (CLI \u4E00\u6B65\u63A5\u5165)", "claude", setupInfo?.claude_code || "\u52A0\u8F7D\u4E2D..."],
         ["Cursor (~/.cursor/mcp.json)", "cursor", setupInfo?.cursor || "\u52A0\u8F7D\u4E2D..."],
-        ["Antigravity MCP \u914D\u7F6E", "antigravity", setupInfo?.antigravity || "\u52A0\u8F7D\u4E2D..."],
-        ["Obsidian Markdown \u77E5\u8BC6\u5E93\u76EE\u5F55", "vault", setupInfo?.vault_dir || "~/.memoryx/vault"]
+        ["Obsidian Vault \u53CC\u5411\u94FE\u63A5 Markdown \u4ED3\u5E93\uFF08\u53EF\u76F4\u63A5\u7528 Obsidian \u6253\u5F00\uFF09", "vault", setupInfo?.vault_dir || "~/.memoryx/vault"]
       ].map(
         ([title, key, content]) => h(
           "div",

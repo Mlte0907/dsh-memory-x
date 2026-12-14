@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -9,9 +9,10 @@ use uuid::Uuid;
 
 use crate::tokenizer::{decode_f32_le, embed_local, encode_f32_le, l2_normalize, tokenize_for_fts};
 use crate::types::{
-    BrainAnalytics, BrainStats, DailyActivity, Drawer, Hall, HallBreakdown, HealthBreakdown,
-    MemoryCard, MemoryStatus, MemoryXError, ProjectBrief, Result, Room, SaveMemoryInput, Tunnel,
-    TunnelRelation, Wing, WingBreakdown,
+    normalize_source_host, source_host_label, BrainAnalytics, BrainStats, DailyActivity, Drawer,
+    GraphEdge, GraphNode, Hall, HallBreakdown, HealthBreakdown, KnowledgeGraph, LinkedNoteRef,
+    MemoryCard, MemoryStatus, MemoryXError, NoteDetail, PlatformBreakdown, ProjectBrief, Result,
+    Room, SaveMemoryInput, Tunnel, TunnelRelation, Wing, WingBreakdown,
 };
 
 pub const GLOBAL_WING: &str = "global";
@@ -315,6 +316,7 @@ impl MemoryStore {
     ) -> Result<Drawer> {
         let wing = sanitize_slug(wing_slug);
         let room = sanitize_slug(room_slug.unwrap_or(DEFAULT_ROOM));
+        let host = normalize_source_host(source_host);
         if self.get_wing(&wing)?.is_none() {
             self.ensure_wing(&wing, &wing, None, None)?;
         }
@@ -346,7 +348,7 @@ impl MemoryStore {
             INSERT INTO drawers (id, wing_slug, room_slug, session_id, source_host, role, content, content_hash, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             "#,
-            params![id, wing, room, session_id, source_host, role, normalized, content_hash, now],
+            params![id, wing, room, session_id, host, role, normalized, content_hash, now],
         )?;
 
         Ok(Drawer {
@@ -354,7 +356,7 @@ impl MemoryStore {
             wing_slug: wing,
             room_slug: room,
             session_id: session_id.map(ToOwned::to_owned),
-            source_host: source_host.to_string(),
+            source_host: host,
             role: role.to_string(),
             content: normalized.to_string(),
             content_hash,
@@ -406,12 +408,7 @@ impl MemoryStore {
 
         let keywords = input.keywords.unwrap_or_default();
         let keywords_json = serde_json::to_string(&keywords)?;
-        let source_host = input
-            .source_host
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("memoryx")
-            .to_string();
+        let source_host = normalize_source_host(input.source_host.as_deref().unwrap_or("memoryx"));
         let importance = input.importance.unwrap_or(0.75).clamp(0.1, 1.0);
         let confidence = input.confidence.unwrap_or(0.85).clamp(0.1, 1.0);
 
@@ -491,6 +488,20 @@ impl MemoryStore {
 
         if let Some(sid) = input.session_id.as_deref() {
             let _ = self.record_session_memory(sid, &id, "written");
+        }
+
+        // Auto-link Obsidian-style [[target]] or [[target|alias]] wikilinks found in text
+        let wiki_targets = extract_wikilink_targets(&[
+            summary.as_str(),
+            body.as_str(),
+            input.prevention.as_deref().unwrap_or(""),
+        ]);
+        for target in wiki_targets {
+            if let Some(peer_id) = self.resolve_memory_ref(&target)? {
+                if peer_id != id {
+                    let _ = self.add_tunnel(&id, &peer_id, TunnelRelation::Related, Some("wikilink"));
+                }
+            }
         }
 
         self.mark_brief_stale(&wing_slug)?;
@@ -1024,6 +1035,50 @@ impl MemoryStore {
             archived: stats.archived_memories_count,
         };
 
+        // Platform breakdown (Agent host attribution)
+        let mut plat_mem: HashMap<String, i64> = HashMap::new();
+        let mut stmt_pm = self
+            .conn
+            .prepare("SELECT source_host, COUNT(*) FROM memories WHERE status != 'archived' GROUP BY source_host")?;
+        for row in stmt_pm.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (raw_h, c) = row?;
+            *plat_mem.entry(normalize_source_host(&raw_h)).or_insert(0) += c;
+        }
+        let mut plat_drw: HashMap<String, i64> = HashMap::new();
+        let mut stmt_pd = self
+            .conn
+            .prepare("SELECT source_host, COUNT(*) FROM drawers GROUP BY source_host")?;
+        for row in stmt_pd.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (raw_h, c) = row?;
+            *plat_drw.entry(normalize_source_host(&raw_h)).or_insert(0) += c;
+        }
+        let all_hosts: HashSet<String> = plat_mem.keys().chain(plat_drw.keys()).cloned().collect();
+        let total_mem_plat: i64 = plat_mem.values().sum();
+        let mut platform_breakdown: Vec<PlatformBreakdown> = all_hosts
+            .into_iter()
+            .map(|h| {
+                let mc = *plat_mem.get(&h).unwrap_or(&0);
+                let dc = *plat_drw.get(&h).unwrap_or(&0);
+                let percent = if total_mem_plat > 0 {
+                    ((mc as f64) / (total_mem_plat as f64) * 1000.0).round() / 10.0
+                } else {
+                    0.0
+                };
+                PlatformBreakdown {
+                    label: source_host_label(&h).to_string(),
+                    host: h,
+                    memories_count: mc,
+                    drawers_count: dc,
+                    percent,
+                }
+            })
+            .collect();
+        platform_breakdown.sort_by(|a, b| {
+            (b.memories_count * 10 + b.drawers_count)
+                .cmp(&(a.memories_count * 10 + a.drawers_count))
+                .then_with(|| a.host.cmp(&b.host))
+        });
+
         Ok(BrainAnalytics {
             stats,
             daily_7d,
@@ -1033,8 +1088,379 @@ impl MemoryStore {
             top_keywords,
             recent_tunnels,
             health,
+            platform_breakdown,
         })
     }
+
+    fn resolve_memory_ref(&self, raw_ref: &str) -> Result<Option<String>> {
+        let cleaned = raw_ref
+            .trim()
+            .rsplit('/')
+            .next()
+            .unwrap_or(raw_ref)
+            .trim_end_matches(".md")
+            .trim();
+        if cleaned.is_empty() {
+            return Ok(None);
+        }
+        if let Some(id) = self
+            .conn
+            .query_row("SELECT id FROM memories WHERE id = ?1", params![cleaned], |r| r.get::<_, String>(0))
+            .optional()?
+        {
+            return Ok(Some(id));
+        }
+        self.conn
+            .query_row(
+                "SELECT id FROM memories WHERE LOWER(title) = LOWER(?1) AND status != 'archived' ORDER BY updated_at DESC LIMIT 1",
+                params![cleaned],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn get_graph(
+        &self,
+        wing_slug: Option<&str>,
+        source_host: Option<&str>,
+        include_archived: bool,
+        limit: usize,
+    ) -> Result<KnowledgeGraph> {
+        let cap = limit.clamp(10, 260);
+        let mut sql = String::from(
+            "SELECT id, wing_slug, room_slug, hall, title, summary, body, keywords_json, cause, outcome, prevention, drawer_id, source_host, session_id, status, superseded_by, confidence, importance, strength, recall_count, valid_from, valid_until, created_at, updated_at, last_recalled_at FROM memories WHERE 1=1",
+        );
+        let mut bind: Vec<rusqlite::types::Value> = Vec::new();
+        if !include_archived {
+            sql.push_str(" AND status != 'archived'");
+        }
+        if let Some(w) = wing_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND wing_slug = ?");
+            bind.push(sanitize_slug(w).into());
+        }
+        if let Some(h) = source_host.map(str::trim).filter(|s| !s.is_empty()) {
+            sql.push_str(" AND LOWER(source_host) = ?");
+            bind.push(normalize_source_host(h).into());
+        }
+        sql.push_str(" ORDER BY importance DESC, recall_count DESC, updated_at DESC LIMIT ?");
+        bind.push((cap as i64).into());
+
+        let mut stmt = self.conn.prepare(&sql)?;
+        let cards = stmt
+            .query_map(rusqlite::params_from_iter(bind), row_to_memory)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let node_ids: HashSet<String> = cards.iter().map(|c| c.id.clone()).collect();
+        let mut edges: Vec<GraphEdge> = Vec::new();
+        let mut seen_pairs: HashSet<(String, String, String)> = HashSet::new();
+        let mut degree_map: HashMap<String, usize> = HashMap::new();
+
+        let mut stmt_tun = self
+            .conn
+            .prepare("SELECT id, from_memory_id, to_memory_id, relation, note, created_at FROM tunnels")?;
+        for row in stmt_tun.query_map([], row_to_tunnel)? {
+            let t = row?;
+            if node_ids.contains(&t.from_memory_id) && node_ids.contains(&t.to_memory_id) {
+                let rel = t.relation.as_str().to_string();
+                let (a, b) = if t.from_memory_id < t.to_memory_id {
+                    (t.from_memory_id.clone(), t.to_memory_id.clone())
+                } else {
+                    (t.to_memory_id.clone(), t.from_memory_id.clone())
+                };
+                if seen_pairs.insert((a, b, rel.clone())) {
+                    *degree_map.entry(t.from_memory_id.clone()).or_insert(0) += 1;
+                    *degree_map.entry(t.to_memory_id.clone()).or_insert(0) += 1;
+                    edges.push(GraphEdge {
+                        source: t.from_memory_id,
+                        target: t.to_memory_id,
+                        relation: rel,
+                        note: t.note,
+                        weight: 1.0,
+                    });
+                }
+            }
+        }
+
+        // Synthesize lightweight constellation edges for isolated stars sharing keywords or wing+room
+        let mut kw_index: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut room_index: HashMap<(String, String), Vec<usize>> = HashMap::new();
+        for (idx, c) in cards.iter().enumerate() {
+            for kw in &c.keywords {
+                let norm = kw.trim().to_ascii_lowercase();
+                if norm.chars().count() >= 2 {
+                    kw_index.entry(norm).or_default().push(idx);
+                }
+            }
+            room_index
+                .entry((c.wing_slug.clone(), c.room_slug.clone()))
+                .or_default()
+                .push(idx);
+        }
+
+        for i in 0..cards.len() {
+            if *degree_map.get(&cards[i].id).unwrap_or(&0) >= 2 {
+                continue;
+            }
+            let mut added_for_i = 0usize;
+            for kw in &cards[i].keywords {
+                let norm = kw.trim().to_ascii_lowercase();
+                if let Some(peers) = kw_index.get(&norm) {
+                    for &j in peers {
+                        if i == j {
+                            continue;
+                        }
+                        let (a, b) = if cards[i].id < cards[j].id {
+                            (cards[i].id.clone(), cards[j].id.clone())
+                        } else {
+                            (cards[j].id.clone(), cards[i].id.clone())
+                        };
+                        if seen_pairs.insert((a, b, "shared_tag".to_string())) {
+                            *degree_map.entry(cards[i].id.clone()).or_insert(0) += 1;
+                            *degree_map.entry(cards[j].id.clone()).or_insert(0) += 1;
+                            edges.push(GraphEdge {
+                                source: cards[i].id.clone(),
+                                target: cards[j].id.clone(),
+                                relation: "shared_tag".to_string(),
+                                note: Some(format!("#{norm}")),
+                                weight: 0.45,
+                            });
+                            added_for_i += 1;
+                            if added_for_i >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if added_for_i >= 2 {
+                    break;
+                }
+            }
+
+            if *degree_map.get(&cards[i].id).unwrap_or(&0) == 0 {
+                if let Some(peers) = room_index.get(&(cards[i].wing_slug.clone(), cards[i].room_slug.clone())) {
+                    for &j in peers {
+                        if i == j {
+                            continue;
+                        }
+                        let (a, b) = if cards[i].id < cards[j].id {
+                            (cards[i].id.clone(), cards[j].id.clone())
+                        } else {
+                            (cards[j].id.clone(), cards[i].id.clone())
+                        };
+                        if seen_pairs.insert((a, b, "same_room".to_string())) {
+                            *degree_map.entry(cards[i].id.clone()).or_insert(0) += 1;
+                            *degree_map.entry(cards[j].id.clone()).or_insert(0) += 1;
+                            edges.push(GraphEdge {
+                                source: cards[i].id.clone(),
+                                target: cards[j].id.clone(),
+                                relation: "same_room".to_string(),
+                                note: Some(format!("{}/{}", cards[i].wing_slug, cards[i].room_slug)),
+                                weight: 0.35,
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut wing_set: HashSet<String> = HashSet::new();
+        let mut platform_set: HashSet<String> = HashSet::new();
+        let nodes: Vec<GraphNode> = cards
+            .into_iter()
+            .map(|c| {
+                let deg = *degree_map.get(&c.id).unwrap_or(&0);
+                wing_set.insert(c.wing_slug.clone());
+                platform_set.insert(c.source_host.clone());
+                GraphNode {
+                    id: c.id,
+                    wing_slug: c.wing_slug,
+                    room_slug: c.room_slug,
+                    hall: c.hall,
+                    title: c.title,
+                    summary: c.summary,
+                    source_host: c.source_host,
+                    status: c.status,
+                    importance: c.importance,
+                    strength: c.strength,
+                    recall_count: c.recall_count,
+                    degree: deg,
+                    keywords: c.keywords,
+                    updated_at: c.updated_at,
+                }
+            })
+            .collect();
+
+        let mut wings: Vec<String> = wing_set.into_iter().collect();
+        wings.sort();
+        let mut platforms: Vec<String> = platform_set.into_iter().collect();
+        platforms.sort();
+
+        Ok(KnowledgeGraph {
+            nodes,
+            edges,
+            wings,
+            platforms,
+        })
+    }
+
+    pub fn get_note_links(&self, id: &str) -> Result<(Vec<LinkedNoteRef>, Vec<LinkedNoteRef>)> {
+        let tunnels = self.get_tunnels_for(id)?;
+        let mut outgoing = Vec::new();
+        let mut backlinks = Vec::new();
+        for t in tunnels {
+            if t.from_memory_id == id {
+                if let Some(peer) = self.get_memory(&t.to_memory_id)? {
+                    outgoing.push(LinkedNoteRef {
+                        id: peer.id,
+                        title: peer.title,
+                        wing_slug: peer.wing_slug,
+                        hall: peer.hall,
+                        source_host: peer.source_host,
+                        relation: t.relation.as_str().to_string(),
+                        note: t.note,
+                    });
+                }
+            } else if t.to_memory_id == id {
+                if let Some(peer) = self.get_memory(&t.from_memory_id)? {
+                    backlinks.push(LinkedNoteRef {
+                        id: peer.id,
+                        title: peer.title,
+                        wing_slug: peer.wing_slug,
+                        hall: peer.hall,
+                        source_host: peer.source_host,
+                        relation: t.relation.as_str().to_string(),
+                        note: t.note,
+                    });
+                }
+            }
+        }
+        Ok((outgoing, backlinks))
+    }
+
+    pub fn get_note_detail(&self, id: &str) -> Result<Option<NoteDetail>> {
+        let Some(card) = self.get_memory(id)? else {
+            return Ok(None);
+        };
+        let (outgoing_links, backlinks) = self.get_note_links(id)?;
+        let drawer = match card.drawer_id.as_deref() {
+            Some(did) => self.get_drawer(did)?,
+            None => None,
+        };
+        let markdown = render_obsidian_note_markdown(&card, &outgoing_links, &backlinks);
+        Ok(Some(NoteDetail {
+            card,
+            outgoing_links,
+            backlinks,
+            markdown,
+            drawer,
+        }))
+    }
+}
+
+pub fn render_obsidian_note_markdown(
+    card: &MemoryCard,
+    outgoing: &[LinkedNoteRef],
+    backlinks: &[LinkedNoteRef],
+) -> String {
+    use std::fmt::Write as _;
+    let mut md = String::new();
+    let esc = |s: &str| s.replace('"', "\\\"");
+    writeln!(&mut md, "---").ok();
+    writeln!(&mut md, "id: {}", card.id).ok();
+    writeln!(&mut md, "title: \"{}\"", esc(&card.title)).ok();
+    writeln!(&mut md, "wing: {}", card.wing_slug).ok();
+    writeln!(&mut md, "room: {}", card.room_slug).ok();
+    writeln!(&mut md, "hall: {}", card.hall.as_str()).ok();
+    writeln!(&mut md, "source_host: {}", card.source_host).ok();
+    writeln!(&mut md, "platform: \"{}\"", source_host_label(&card.source_host)).ok();
+    writeln!(&mut md, "status: {}", card.status.as_str()).ok();
+    writeln!(&mut md, "strength: {:.2}", card.strength).ok();
+    writeln!(&mut md, "recall_count: {}", card.recall_count).ok();
+    writeln!(&mut md, "updated_at: {}", card.updated_at.to_rfc3339()).ok();
+    if !card.keywords.is_empty() {
+        writeln!(
+            &mut md,
+            "tags: [{}]",
+            card.keywords
+                .iter()
+                .map(|k| format!("\"{}\"", esc(k)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .ok();
+    }
+    writeln!(&mut md, "---\n").ok();
+    writeln!(&mut md, "# {}\n", card.title).ok();
+    writeln!(
+        &mut md,
+        "> **Source Agent**: `{}` ({}) | **Location**: `[[{}/BRIEF|{}]] / {}` | **Hall**: `{}`\n",
+        card.source_host,
+        source_host_label(&card.source_host),
+        card.wing_slug,
+        card.wing_slug,
+        card.room_slug,
+        card.hall.as_str()
+    )
+    .ok();
+    writeln!(&mut md, "{}\n", card.summary).ok();
+    if card.body != card.summary {
+        writeln!(&mut md, "{}\n", card.body).ok();
+    }
+    if let Some(c) = card.cause.as_deref() {
+        writeln!(&mut md, "- **Cause**: {c}").ok();
+    }
+    if let Some(o) = card.outcome.as_deref() {
+        writeln!(&mut md, "- **Outcome**: {o}").ok();
+    }
+    if let Some(p) = card.prevention.as_deref() {
+        writeln!(&mut md, "- **Prevention**: {p}").ok();
+    }
+    if !outgoing.is_empty() {
+        writeln!(&mut md, "\n## Outgoing Links").ok();
+        for r in outgoing {
+            writeln!(
+                &mut md,
+                "- `{}` [[{}/notes/{}|{}]] (`{}`)",
+                r.relation, r.wing_slug, r.id, r.title, r.source_host
+            )
+            .ok();
+        }
+    }
+    if !backlinks.is_empty() {
+        writeln!(&mut md, "\n## Backlinks").ok();
+        for r in backlinks {
+            writeln!(
+                &mut md,
+                "- `{}` [[{}/notes/{}|{}]] (`{}`)",
+                r.relation, r.wing_slug, r.id, r.title, r.source_host
+            )
+            .ok();
+        }
+    }
+    md
+}
+
+fn extract_wikilink_targets(texts: &[&str]) -> Vec<String> {
+    let mut out = Vec::new();
+    for text in texts {
+        let mut rest = *text;
+        while let Some(start) = rest.find("[[") {
+            let after = &rest[start + 2..];
+            if let Some(end) = after.find("]]") {
+                let raw = &after[..end];
+                let target = raw.split('|').next().unwrap_or(raw).trim();
+                if !target.is_empty() && !out.iter().any(|x| x == target) {
+                    out.push(target.to_string());
+                }
+                rest = &after[end + 2..];
+            } else {
+                break;
+            }
+        }
+    }
+    out
 }
 
 pub fn sanitize_slug(raw: &str) -> String {

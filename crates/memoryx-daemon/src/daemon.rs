@@ -113,6 +113,14 @@ struct MemoriesQuery {
 }
 
 #[derive(Deserialize)]
+struct GraphQuery {
+    wing: Option<String>,
+    host: Option<String>,
+    include_archived: Option<bool>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
 struct CodeRequest {
     script: String,
     wing_slug: Option<String>,
@@ -217,6 +225,8 @@ pub async fn run_daemon(bind_host: &str, port: u16) -> Result<(), Box<dyn std::e
         .route("/api/setup", get(get_setup))
         .route("/api/wings", get(get_wings))
         .route("/api/memories", get(get_memories))
+        .route("/api/graph", get(get_graph))
+        .route("/api/note/:id", get(get_note))
         .route("/api/memory/:id", delete(delete_memory))
         .route("/api/memory/:id/archive", post(post_archive_memory))
         .route("/api/brief", get(get_brief))
@@ -330,22 +340,55 @@ async fn get_setup(State(st): State<DaemonState>) -> impl IntoResponse {
         .map(|p| p.display().to_string())
         .unwrap_or_else(|_| "memoryx".to_string());
     let vault = st.vault_dir.display().to_string();
-    let mcp_json = serde_json::json!({
-        "mcpServers": {
-            "memoryx": {
-                "command": exe,
-                "args": ["mcp"]
+    let make_cfg = |host: &str| {
+        serde_json::json!({
+            "mcpServers": {
+                "memoryx": {
+                    "command": exe,
+                    "args": ["mcp", "--host", host],
+                    "env": { "MEMORYX_SOURCE_HOST": host }
+                }
             }
-        }
-    });
+        })
+    };
     Json(serde_json::json!({
         "ok": true,
         "binary_path": exe,
         "vault_dir": vault,
-        "claude_code": format!("claude mcp add memoryx -- \"{exe}\" mcp --cwd ."),
-        "cursor": serde_json::to_string_pretty(&mcp_json).unwrap_or_default(),
-        "antigravity": serde_json::to_string_pretty(&mcp_json).unwrap_or_default(),
+        "antigravity_config_path": "~/.gemini/config/mcp_config.json",
+        "claude_code": format!("claude mcp add memoryx -e MEMORYX_SOURCE_HOST=claude-code -- \"{exe}\" mcp --host claude-code --cwd ."),
+        "cursor": serde_json::to_string_pretty(&make_cfg("cursor")).unwrap_or_default(),
+        "antigravity": serde_json::to_string_pretty(&make_cfg("antigravity")).unwrap_or_default(),
     }))
+}
+
+async fn get_graph(
+    State(st): State<DaemonState>,
+    Query(q): Query<GraphQuery>,
+) -> impl IntoResponse {
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.get_graph(
+        q.wing.as_deref(),
+        q.host.as_deref(),
+        q.include_archived.unwrap_or(false),
+        q.limit.unwrap_or(140),
+    ) {
+        Ok(graph) => Json(serde_json::json!({ "ok": true, "graph": graph })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn get_note(State(st): State<DaemonState>, Path(id): Path<String>) -> impl IntoResponse {
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.get_note_detail(&id) {
+        Ok(Some(detail)) => Json(serde_json::json!({ "ok": true, "note": detail })).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, format!("note {id} not found")).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
 }
 
 async fn post_archive_memory(

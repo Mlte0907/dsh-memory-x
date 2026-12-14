@@ -33,6 +33,7 @@ export interface RecallResponse {
       hall: string
       title: string
       summary: string
+      source_host?: string
       cause?: string | null
       outcome?: string | null
       prevention?: string | null
@@ -487,6 +488,28 @@ export class MemoryXClient {
     if (params.status) q.set('status', params.status)
     if (params.limit !== undefined) q.set('limit', String(params.limit))
     return this.request<Array<Record<string, unknown>>>(`/api/memories?${q.toString()}`, {
+      method: 'GET',
+    })
+  }
+
+  async getGraph(params: {
+    wing?: string
+    host?: string
+    include_archived?: boolean
+    limit?: number
+  } = {}): Promise<Record<string, unknown>> {
+    const q = new URLSearchParams()
+    if (params.wing) q.set('wing', params.wing)
+    if (params.host) q.set('host', params.host)
+    if (params.include_archived) q.set('include_archived', 'true')
+    if (params.limit !== undefined) q.set('limit', String(params.limit))
+    return this.request<Record<string, unknown>>(`/api/graph?${q.toString()}`, {
+      method: 'GET',
+    })
+  }
+
+  async getNote(id: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(`/api/note/${encodeURIComponent(id)}`, {
       method: 'GET',
     })
   }

@@ -18,14 +18,14 @@ const RECURSION_LIMIT: usize = 64;
 
 /// Compact TypeScript declaration (~360 tokens) injected into memory_code tool schema.
 pub const CODE_MODE_DTS: &str = r#"declare const mem: {
-  search(query: string, opts?: { wing?: string; room?: string; hall?: "atlas"|"decisions"|"pitfalls"|"golden_cases"|"profile"|"episodes"; limit?: number; include_global?: boolean; include_superseded?: boolean; min_score?: number }): Array<{ id: string; wing_slug: string; room_slug: string; hall: string; title: string; summary: string; body: string; keywords: string[]; cause?: string; outcome?: string; prevention?: string; drawer_id?: string; status: string; superseded_by?: string; score: number }>;
+  search(query: string, opts?: { wing?: string; room?: string; hall?: "atlas"|"decisions"|"pitfalls"|"golden_cases"|"profile"|"episodes"; limit?: number; include_global?: boolean; include_superseded?: boolean; min_score?: number }): Array<{ id: string; wing_slug: string; room_slug: string; hall: string; source_host: string; title: string; summary: string; body: string; keywords: string[]; cause?: string; outcome?: string; prevention?: string; drawer_id?: string; status: string; superseded_by?: string; score: number }>;
   brief(wing?: string): { wing_slug: string; brief_markdown: string; est_tokens: number };
-  drawer(id: string, maxChars?: number): { id: string; wing_slug: string; role: string; content: string; truncated: boolean } | null;
+  drawer(id: string, maxChars?: number): { id: string; wing_slug: string; source_host: string; role: string; content: string; truncated: boolean } | null;
   tunnels(memoryId: string): Array<{ id: string; from_memory_id: string; to_memory_id: string; relation: string; note?: string }>;
-  timeline(opts?: { wing?: string; hall?: string; limit?: number }): Array<{ id: string; wing_slug: string; hall: string; title: string; summary: string; status: string; updated_at: string }>;
+  timeline(opts?: { wing?: string; hall?: string; limit?: number }): Array<{ id: string; wing_slug: string; hall: string; source_host: string; title: string; summary: string; status: string; updated_at: string }>;
   wings(): Array<{ slug: string; name: string; repo_remote?: string; root_path?: string }>;
   stats(): { wings_count: number; drawers_count: number; active_memories_count: number; superseded_memories_count: number; tunnels_count: number; est_tokens_saved: number };
-  save(input: { hall: string; title: string; summary: string; body?: string; wing?: string; room?: string; keywords?: string[]; cause?: string; outcome?: string; prevention?: string; supersedes_id?: string }): { id: string; wing_slug: string; hall: string; title: string };
+  save(input: { hall: string; title: string; summary: string; body?: string; wing?: string; room?: string; source_host?: string; keywords?: string[]; cause?: string; outcome?: string; prevention?: string; supersedes_id?: string }): { id: string; wing_slug: string; hall: string; source_host: string; title: string };
 };"#;
 
 #[derive(Clone)]
@@ -223,6 +223,7 @@ pub fn run_code(
                         "id": d.id,
                         "wing_slug": d.wing_slug,
                         "room_slug": d.room_slug,
+                        "source_host": d.source_host,
                         "role": d.role,
                         "content": content,
                         "truncated": truncated,
@@ -361,7 +362,12 @@ pub fn run_code(
                         .and_then(|v| v.as_str())
                         .map(ToOwned::to_owned),
                     drawer_id: None,
-                    source_host: Some("code-mode".to_string()),
+                    source_host: Some(
+                        obj.get("source_host")
+                            .and_then(|v| v.as_str())
+                            .map(ToOwned::to_owned)
+                            .unwrap_or_else(|| "code-mode".to_string()),
+                    ),
                     session_id: None,
                     importance: None,
                     confidence: None,
@@ -377,6 +383,7 @@ pub fn run_code(
                 "id": saved.id,
                 "wing_slug": saved.wing_slug,
                 "hall": saved.hall,
+                "source_host": saved.source_host,
                 "title": saved.title,
             });
             json_to_js(&v, ctx)

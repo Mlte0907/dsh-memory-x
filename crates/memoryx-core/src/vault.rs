@@ -2,10 +2,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use crate::storage::MemoryStore;
-use crate::types::{Hall, MemoryStatus, Result};
+use crate::storage::{render_obsidian_note_markdown, MemoryStore};
+use crate::types::{source_host_label, Hall, MemoryStatus, Result};
 
-/// Mirror MemoryX Palace into human-readable Obsidian-compatible Markdown files.
+/// Mirror MemoryX Palace into human-readable Obsidian-compatible Markdown files:
+/// - `<wing>/notes/<id>.md`: Atomic Zettelkasten notes with YAML frontmatter, `[[wikilinks]]`, and Backlinks
+/// - `<wing>/<hall>.md`: Hall MOC linking into atomic notes
+/// - `INDEX.md`: Top-level Obsidian Vault index
 pub fn sync_vault(store: &MemoryStore, vault_dir: &Path) -> Result<usize> {
     fs::create_dir_all(vault_dir)?;
     let wings = store.list_wings()?;
@@ -27,7 +30,8 @@ pub fn sync_vault(store: &MemoryStore, vault_dir: &Path) -> Result<usize> {
 
     for w in wings {
         let wing_dir = vault_dir.join(&w.slug);
-        fs::create_dir_all(&wing_dir)?;
+        let notes_dir = wing_dir.join("notes");
+        fs::create_dir_all(&notes_dir)?;
 
         // Write BRIEF.md
         let brief = store.get_or_build_l1_brief(Some(&w.slug), None, false)?;
@@ -73,47 +77,55 @@ pub fn sync_vault(store: &MemoryStore, vault_dir: &Path) -> Result<usize> {
                     MemoryStatus::Superseded => "SUPERSEDED",
                     MemoryStatus::Archived => "ARCHIVED",
                 };
-                writeln!(&mut md, "## [{}] {} (`{}`)\n", badge, m.title, m.id).ok();
+                let (outgoing, backlinks) = store.get_note_links(&m.id)?;
+                let note_md = render_obsidian_note_markdown(&m, &outgoing, &backlinks);
+                fs::write(notes_dir.join(format!("{}.md", m.id)), note_md)?;
+                files_written += 1;
+
                 writeln!(
                     &mut md,
-                    "- **Room**: `{}` | **Host**: `{}` | **Strength**: {:.2} | **Recalls**: {}",
-                    m.room_slug, m.source_host, m.strength, m.recall_count
+                    "## [{}] [[{}/notes/{}|{}]] (`{}`)\n",
+                    badge, m.wing_slug, m.id, m.title, m.id
+                )
+                .ok();
+                writeln!(
+                    &mut md,
+                    "- **Room**: `{}` | **Agent**: `{}` ({}) | **Strength**: {:.2} | **Recalls**: {}",
+                    m.room_slug,
+                    m.source_host,
+                    source_host_label(&m.source_host),
+                    m.strength,
+                    m.recall_count
                 )
                 .ok();
                 if let Some(sb) = m.superseded_by.as_deref() {
-                    writeln!(&mut md, "- **Superseded by**: `{sb}`").ok();
+                    writeln!(&mut md, "- **Superseded by**: [[{}/notes/{}|{}]]", m.wing_slug, sb, sb).ok();
                 }
                 if !m.keywords.is_empty() {
                     writeln!(&mut md, "- **Keywords**: {}", m.keywords.join(", ")).ok();
                 }
                 writeln!(&mut md, "\n{}\n", m.summary).ok();
-                if m.body != m.summary {
-                    writeln!(&mut md, "{}\n", m.body).ok();
-                }
                 if let Some(c) = m.cause.as_deref() {
                     writeln!(&mut md, "- **Cause**: {c}").ok();
-                }
-                if let Some(o) = m.outcome.as_deref() {
-                    writeln!(&mut md, "- **Outcome**: {o}").ok();
                 }
                 if let Some(p) = m.prevention.as_deref() {
                     writeln!(&mut md, "- **Prevention**: {p}").ok();
                 }
-                let tunnels = store.get_tunnels_for(&m.id)?;
-                if !tunnels.is_empty() {
-                    writeln!(&mut md, "- **Tunnels**:").ok();
-                    for t in tunnels {
-                        let peer = if t.from_memory_id == m.id {
-                            &t.to_memory_id
-                        } else {
-                            &t.from_memory_id
-                        };
+                if !outgoing.is_empty() || !backlinks.is_empty() {
+                    writeln!(&mut md, "- **Links**:").ok();
+                    for r in &outgoing {
                         writeln!(
                             &mut md,
-                            "  - `{}` → `{}` {}",
-                            t.relation.as_str(),
-                            peer,
-                            t.note.as_deref().unwrap_or("")
+                            "  - → `{}` [[{}/notes/{}|{}]] (`{}`)",
+                            r.relation, r.wing_slug, r.id, r.title, r.source_host
+                        )
+                        .ok();
+                    }
+                    for r in &backlinks {
+                        writeln!(
+                            &mut md,
+                            "  - ← `{}` [[{}/notes/{}|{}]] (`{}`)",
+                            r.relation, r.wing_slug, r.id, r.title, r.source_host
                         )
                         .ok();
                     }

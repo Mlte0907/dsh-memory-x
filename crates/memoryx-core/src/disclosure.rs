@@ -114,7 +114,7 @@ impl MemoryStore {
         if !atlas.is_empty() {
             writeln!(&mut out, "\n### Atlas").ok();
             for m in atlas {
-                writeln!(&mut out, "- [{}] **{}**: {}", m.id, m.title, truncate_chars(&m.summary, 140)).ok();
+                writeln!(&mut out, "- [{} | via {}] **{}**: {}", m.id, m.source_host, m.title, truncate_chars(&m.summary, 140)).ok();
             }
         }
         if !pitfalls.is_empty() {
@@ -127,8 +127,9 @@ impl MemoryStore {
                     .unwrap_or_default();
                 writeln!(
                     &mut out,
-                    "- [{}] **{}**: {}{}",
+                    "- [{} | via {}] **{}**: {}{}",
                     m.id,
+                    m.source_host,
                     m.title,
                     truncate_chars(&m.summary, 120),
                     prev
@@ -139,19 +140,19 @@ impl MemoryStore {
         if !decisions.is_empty() {
             writeln!(&mut out, "\n### Decisions").ok();
             for m in decisions {
-                writeln!(&mut out, "- [{}] **{}**: {}", m.id, m.title, truncate_chars(&m.summary, 120)).ok();
+                writeln!(&mut out, "- [{} | via {}] **{}**: {}", m.id, m.source_host, m.title, truncate_chars(&m.summary, 120)).ok();
             }
         }
         if !golden.is_empty() {
             writeln!(&mut out, "\n### Golden Cases").ok();
             for m in golden {
-                writeln!(&mut out, "- [{}] **{}**: {}", m.id, m.title, truncate_chars(&m.summary, 120)).ok();
+                writeln!(&mut out, "- [{} | via {}] **{}**: {}", m.id, m.source_host, m.title, truncate_chars(&m.summary, 120)).ok();
             }
         }
         if !global_pitfalls.is_empty() {
             writeln!(&mut out, "\n### Cross-Project Global Guardrails").ok();
             for m in global_pitfalls {
-                writeln!(&mut out, "- [{}] **{}**: {}", m.id, m.title, truncate_chars(&m.summary, 100)).ok();
+                writeln!(&mut out, "- [{} | via {}] **{}**: {}", m.id, m.source_host, m.title, truncate_chars(&m.summary, 100)).ok();
             }
         }
 
@@ -189,7 +190,7 @@ impl MemoryStore {
         if !working.is_empty() {
             writeln!(&mut out, "\n### Session Working Memory (Recovered After Compaction)").ok();
             for m in working {
-                writeln!(&mut out, "- [{}|{}] **{}**: {}", m.id, m.hall.as_str(), m.title, truncate_chars(&m.summary, 140)).ok();
+                writeln!(&mut out, "- [{}|{} | via {}] **{}**: {}", m.id, m.hall.as_str(), m.source_host, m.title, truncate_chars(&m.summary, 140)).ok();
             }
         }
         if !drawers.is_empty() {

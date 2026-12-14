@@ -354,6 +354,10 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
       String(assemblyWithAmbient.variables[VARIABLE_NAME] ?? '').includes('Embedded DSH panel proxy'),
       'expected ambient recall to auto-inject matching turn memory',
     )
+    assert.ok(
+      String(assemblyWithAmbient.variables[VARIABLE_NAME] ?? '').includes('via dsh'),
+      'expected ambient recall to include source_host platform badge',
+    )
     assert.equal(codeApiJson.ok, true)
     assert.ok(
       Array.isArray(codeApiJson.value) &&
@@ -363,15 +367,32 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
     const evolveApiJson = await callRoute('POST', '/api/memoryx/evolve', {})
     assert.equal(evolveApiJson.ok, true)
 
+    const graphApiJson = await callRoute('GET', '/api/memoryx/graph')
+    assert.equal(graphApiJson.ok, true)
+    assert.ok(Array.isArray(graphApiJson.graph.nodes) && graphApiJson.graph.nodes.length >= 2)
+    assert.ok(Array.isArray(graphApiJson.graph.platforms) && graphApiJson.graph.platforms.includes('dsh'))
+
+    const noteApiJson = await callRoute(
+      'GET',
+      `/api/memoryx/note?id=${encodeURIComponent(saveApiJson.card.id)}`,
+    )
+    assert.equal(noteApiJson.ok, true)
+    assert.ok(noteApiJson.note.markdown.includes('source_host: dsh'))
+
     const analyticsJson = await callRoute('GET', '/api/memoryx/analytics')
     assert.equal(analyticsJson.ok, true)
     assert.equal(analyticsJson.analytics.daily_7d.length, 7)
     assert.equal(analyticsJson.analytics.heatmap_42d.length, 42)
     assert.equal(analyticsJson.analytics.hall_breakdown.length, 6)
+    assert.ok(
+      Array.isArray(analyticsJson.analytics.platform_breakdown) &&
+        analyticsJson.analytics.platform_breakdown.some((p) => p.host === 'dsh'),
+    )
 
     const setupJson = await callRoute('GET', '/api/memoryx/setup')
     assert.equal(setupJson.ok, true)
     assert.ok(setupJson.claude_code.includes('mcp'))
+    assert.ok(setupJson.antigravity.includes('antigravity'))
 
     const delJson = await callRoute('POST', '/api/memoryx/memory/delete', {
       id: saveApiJson.card.id,
@@ -381,8 +402,8 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
     // Verify Markdown Vault mirror exists
     assert.ok(existsSync(path.join(tmpHome, 'vault', 'INDEX.md')))
 
-    // Verify MCP stdio binary works against the same MEMORYX_HOME
-    const mcpProc = spawn(binPath, ['mcp', '--cwd', workspaceDir], {
+    // Verify MCP stdio binary with --host antigravity works against the same MEMORYX_HOME
+    const mcpProc = spawn(binPath, ['mcp', '--host', 'antigravity', '--cwd', workspaceDir], {
       env: { ...process.env, MEMORYX_HOME: tmpHome },
       stdio: ['pipe', 'pipe', 'pipe'],
     })
@@ -400,15 +421,32 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
         jsonrpc: '2.0',
         id: 2,
         method: 'tools/call',
+        params: {
+          name: 'memory_write',
+          arguments: {
+            hall: 'golden_cases',
+            title: 'Antigravity MCP attribution check',
+            summary: 'Memory saved by Antigravity should clearly state via antigravity.',
+          },
+        },
+      }) + '\n',
+    )
+    mcpProc.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
         params: { name: 'memory_recall', arguments: { query: 'double_braces' } },
       }) + '\n',
     )
     mcpProc.stdin.end()
 
     await new Promise((resolve) => mcpProc.on('close', resolve))
-    assert.equal(lines.length, 2)
+    assert.equal(lines.length, 3)
     assert.equal(lines[0].result.tools.length, 3)
-    assert.match(lines[1].result.content[0].text, /Never put \{\{double_braces\}\}/)
+    assert.match(lines[1].result.content[0].text, /via `antigravity`/)
+    assert.match(lines[2].result.content[0].text, /Never put \{\{double_braces\}\}/)
+    assert.match(lines[2].result.content[0].text, /via dsh/)
 
     await host.emit('session/disposed', {
       id: 'sess-e2e-1',
@@ -504,6 +542,8 @@ test('dist/client.js loads in DSH __ModuleLoader__ and registers sidebar + conve
     assert.ok(!panelTreeJson.includes('自进化整理'), 'manual evolve button should be removed')
     assert.ok(!panelTreeJson.includes('写入新记忆'), 'manual write button should be removed')
     assert.ok(panelTreeJson.includes('全自动进化中'), 'autonomous status pill should be present')
+    assert.ok(panelTreeJson.includes('星系图谱'), 'galaxy graph tab should be present')
+    assert.ok(panelTreeJson.includes('笔记与宫殿'), 'notes & palace tab should be present')
   } finally {
     globalThis.window = origWindow
   }

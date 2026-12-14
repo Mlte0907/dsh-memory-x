@@ -88,6 +88,18 @@ async function buildFallbackAnalytics(client: MemoryXClient): Promise<Record<str
     }
   })
   const reinforced = memories.filter((m) => Number(m.recall_count ?? 0) > 0).length
+  const platCounts = new Map<string, number>()
+  for (const m of memories) {
+    const h = String(m.source_host ?? 'memoryx').toLowerCase()
+    platCounts.set(h, (platCounts.get(h) ?? 0) + 1)
+  }
+  const platform_breakdown = [...platCounts.entries()].map(([host, count]) => ({
+    host,
+    label: host,
+    memories_count: count,
+    drawers_count: 0,
+    percent: activeCount > 0 ? Math.round((count / activeCount) * 1000) / 10 : 0,
+  }))
   return {
     stats,
     daily_7d: heatmap_42d.slice(-7),
@@ -102,6 +114,7 @@ async function buildFallbackAnalytics(client: MemoryXClient): Promise<Record<str
       superseded: Number(stats.superseded_memories_count ?? 0),
       archived: Number(stats.archived_memories_count ?? 0),
     },
+    platform_breakdown,
   }
 }
 
@@ -286,9 +299,10 @@ export function registerMemoryXApi(
             ok: true,
             binary_path: fallbackBin,
             vault_dir: '~/.memoryx/vault',
-            claude_code: `claude mcp add memoryx -- "${fallbackBin}" mcp --cwd .`,
-            cursor: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ['mcp'] } } }, null, 2),
-            antigravity: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ['mcp'] } } }, null, 2),
+            claude_code: `claude mcp add memoryx -e MEMORYX_SOURCE_HOST=claude-code -- "${fallbackBin}" mcp --host claude-code --cwd .`,
+            cursor: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ['mcp', '--host', 'cursor'], env: { MEMORYX_SOURCE_HOST: 'cursor' } } } }, null, 2),
+            antigravity: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ['mcp', '--host', 'antigravity'], env: { MEMORYX_SOURCE_HOST: 'antigravity' } } } }, null, 2),
+            antigravity_config_path: '~/.gemini/config/mcp_config.json',
           })
         }
         throw err
@@ -300,6 +314,39 @@ export function registerMemoryXApi(
       if (!id) return jsonResponse({ ok: false, error: 'id is required' }, 400)
       const drawer = await client.getDrawer(id)
       return jsonResponse({ ok: true, drawer })
+    })
+
+    addRoute('/graph', ['GET'], async (_req, url) => {
+      const wing = url.searchParams.get('wing') || undefined
+      const host = url.searchParams.get('host') || undefined
+      const limitRaw = url.searchParams.get('limit')
+      const limit = limitRaw ? Number(limitRaw) : 140
+      const includeArchived = url.searchParams.get('include_archived') === 'true'
+      try {
+        const res = await client.getGraph({
+          wing,
+          host,
+          include_archived: includeArchived,
+          limit: Number.isFinite(limit) ? limit : 140,
+        })
+        return jsonResponse(res)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('HTTP 404')) {
+          return jsonResponse({
+            ok: true,
+            graph: { nodes: [], edges: [], wings: [], platforms: [] },
+          })
+        }
+        throw err
+      }
+    })
+
+    addRoute('/note', ['GET'], async (_req, url) => {
+      const id = url.searchParams.get('id')?.trim()
+      if (!id) return jsonResponse({ ok: false, error: 'id is required' }, 400)
+      const res = await client.getNote(id)
+      return jsonResponse(res)
     })
 
     addRoute('/memory/archive', ['POST'], async (request) => {

@@ -317,3 +317,108 @@ fn code_mode_sandbox_executes_queries_and_blocks_infinite_loops() {
     let inf = run_code(&store, "while (true) {}", Some("demo"), false).unwrap();
     assert!(!inf.ok);
 }
+
+#[test]
+fn obsidian_links_galaxy_graph_atomic_notes_and_platform_attribution() {
+    let store = MemoryStore::open_in_memory().unwrap();
+    assert_eq!(memoryx_core::normalize_source_host("agy"), "antigravity");
+    assert_eq!(memoryx_core::normalize_source_host("dsh-ui"), "dsh");
+
+    let first = store
+        .save_memory(SaveMemoryInput {
+            wing_slug: Some("galaxy-app".into()),
+            cwd: None,
+            room_slug: Some("graph".into()),
+            hall: Hall::Decisions,
+            title: "Use SVG Force Galaxy Graph".into(),
+            summary: "Render MemoryX Galaxy Graph cleanly inside DSH webview without WebGL dependencies.".into(),
+            body: None,
+            keywords: Some(vec!["obsidian".into(), "galaxy".into(), "graph".into()]),
+            cause: None,
+            outcome: None,
+            prevention: None,
+            drawer_id: None,
+            source_host: Some("dsh".into()),
+            session_id: None,
+            importance: Some(0.9),
+            confidence: Some(0.9),
+            supersedes_id: None,
+            external_embedding: None,
+        })
+        .unwrap();
+
+    let second = store
+        .save_memory(SaveMemoryInput {
+            wing_slug: Some("galaxy-app".into()),
+            cwd: None,
+            room_slug: Some("mcp".into()),
+            hall: Hall::GoldenCases,
+            title: "Antigravity MCP Brain Sync".into(),
+            summary: format!("Connect Antigravity via stdio MCP and link with [[{}|Galaxy Graph]].", first.id),
+            body: Some(format!("Builds cross-platform memory alongside [[Use SVG Force Galaxy Graph]].")),
+            keywords: Some(vec!["obsidian".into(), "antigravity".into(), "graph".into()]),
+            cause: None,
+            outcome: None,
+            prevention: None,
+            drawer_id: None,
+            source_host: Some("antigravity".into()),
+            session_id: None,
+            importance: Some(0.88),
+            confidence: Some(0.9),
+            supersedes_id: None,
+            external_embedding: None,
+        })
+        .unwrap();
+    assert_eq!(second.source_host, "antigravity");
+
+    // Wikilinks created a bidirectional tunnel visible on both note details and the graph
+    let detail_first = store.get_note_detail(&first.id).unwrap().unwrap();
+    assert_eq!(detail_first.backlinks.len(), 1);
+    assert_eq!(detail_first.backlinks[0].id, second.id);
+    assert_eq!(detail_first.backlinks[0].source_host, "antigravity");
+    assert!(detail_first.markdown.contains("source_host: dsh"));
+    assert!(detail_first.markdown.contains("## Backlinks"));
+
+    let detail_second = store.get_note_detail(&second.id).unwrap().unwrap();
+    assert_eq!(detail_second.outgoing_links.len(), 1);
+    assert_eq!(detail_second.outgoing_links[0].id, first.id);
+
+    let graph = store.get_graph(Some("galaxy-app"), None, false, 100).unwrap();
+    assert_eq!(graph.nodes.len(), 2);
+    assert!(!graph.edges.is_empty());
+    assert!(graph.platforms.contains(&"antigravity".to_string()));
+    assert!(graph.platforms.contains(&"dsh".to_string()));
+
+    let brief = store.get_or_build_l1_brief(Some("galaxy-app"), None, false).unwrap();
+    assert!(brief.brief_markdown.contains("via antigravity"));
+    assert!(brief.brief_markdown.contains("via dsh"));
+
+    let analytics = store.get_analytics().unwrap();
+    assert!(analytics
+        .platform_breakdown
+        .iter()
+        .any(|p| p.host == "antigravity" && p.memories_count == 1));
+    assert!(analytics
+        .platform_breakdown
+        .iter()
+        .any(|p| p.host == "dsh" && p.memories_count == 1));
+
+    let dir = tempdir().unwrap();
+    let vault_dir = dir.path().join("vault");
+    let count = sync_vault(&store, &vault_dir).unwrap();
+    assert!(count >= 4);
+    assert!(vault_dir
+        .join("galaxy-app")
+        .join("notes")
+        .join(format!("{}.md", first.id))
+        .exists());
+    let note_disk = std::fs::read_to_string(
+        vault_dir
+            .join("galaxy-app")
+            .join("notes")
+            .join(format!("{}.md", second.id)),
+    )
+    .unwrap();
+    assert!(note_disk.contains("## Outgoing Links"));
+    assert!(note_disk.contains(&format!("[[galaxy-app/notes/{}|Use SVG Force Galaxy Graph]]", first.id)));
+}

@@ -389,4 +389,102 @@ pub struct BrainAnalytics {
     pub top_keywords: Vec<(String, i64)>,
     pub recent_tunnels: Vec<Tunnel>,
     pub health: HealthBreakdown,
+    #[serde(default)]
+    pub platform_breakdown: Vec<PlatformBreakdown>,
+}
+
+pub fn normalize_source_host(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "memoryx" => "memoryx".to_string(),
+        "dsh" | "dsh-ui" | "deepseek-harness" => "dsh".to_string(),
+        "antigravity" | "agy" | "google-antigravity" => "antigravity".to_string(),
+        "claude" | "claude-code" | "claudecode" => "claude-code".to_string(),
+        "cursor" => "cursor".to_string(),
+        "codex" => "codex".to_string(),
+        "memoryx-evolve" | "evolve" => "memoryx-evolve".to_string(),
+        "code-mode" | "codemode" => "code-mode".to_string(),
+        "cli" => "cli".to_string(),
+        "mcp" => "mcp".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn source_host_label(host: &str) -> &'static str {
+    match normalize_source_host(host).as_str() {
+        "dsh" => "DSH",
+        "antigravity" => "Antigravity",
+        "claude-code" => "Claude Code",
+        "cursor" => "Cursor",
+        "codex" => "Codex",
+        "memoryx-evolve" => "MemoryX 自进化",
+        "code-mode" => "Code Mode",
+        "cli" => "CLI",
+        "mcp" => "MCP",
+        _ => "MemoryX",
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlatformBreakdown {
+    pub host: String,
+    pub label: String,
+    pub memories_count: i64,
+    pub drawers_count: i64,
+    pub percent: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphNode {
+    pub id: String,
+    pub wing_slug: String,
+    pub room_slug: String,
+    pub hall: Hall,
+    pub title: String,
+    pub summary: String,
+    pub source_host: String,
+    pub status: MemoryStatus,
+    pub importance: f64,
+    pub strength: f64,
+    pub recall_count: i64,
+    pub degree: usize,
+    pub keywords: Vec<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphEdge {
+    pub source: String,
+    pub target: String,
+    pub relation: String,
+    pub note: Option<String>,
+    pub weight: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KnowledgeGraph {
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+    pub wings: Vec<String>,
+    pub platforms: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedNoteRef {
+    pub id: String,
+    pub title: String,
+    pub wing_slug: String,
+    pub hall: Hall,
+    pub source_host: String,
+    pub relation: String,
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NoteDetail {
+    pub card: MemoryCard,
+    pub outgoing_links: Vec<LinkedNoteRef>,
+    pub backlinks: Vec<LinkedNoteRef>,
+    pub markdown: String,
+    pub drawer: Option<Drawer>,
 }

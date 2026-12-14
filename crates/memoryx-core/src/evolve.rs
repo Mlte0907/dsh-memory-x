@@ -319,6 +319,64 @@ impl MemoryStore {
             }
         }
 
+        // 3.5 Auto-link semantic constellations within each wing for Obsidian Galaxy Graph
+        for w in &wings {
+            let cards = self.list_memories(Some(w), None, Some(MemoryStatus::Active), 120)?;
+            let mut links_per_card: HashMap<String, usize> = HashMap::new();
+            for i in 0..cards.len() {
+                if *links_per_card.get(&cards[i].id).unwrap_or(&0) >= 3 {
+                    continue;
+                }
+                let existing = self.get_tunnels_for(&cards[i].id)?;
+                let kw_i: HashSet<String> = cards[i]
+                    .keywords
+                    .iter()
+                    .map(|k| k.trim().to_ascii_lowercase())
+                    .filter(|k| k.chars().count() >= 2)
+                    .collect();
+                for j in (i + 1)..cards.len() {
+                    if *links_per_card.get(&cards[i].id).unwrap_or(&0) >= 3 {
+                        break;
+                    }
+                    if *links_per_card.get(&cards[j].id).unwrap_or(&0) >= 3 {
+                        continue;
+                    }
+                    let already_linked = existing.iter().any(|t| {
+                        (t.from_memory_id == cards[i].id && t.to_memory_id == cards[j].id)
+                            || (t.from_memory_id == cards[j].id && t.to_memory_id == cards[i].id)
+                    });
+                    if already_linked {
+                        continue;
+                    }
+                    let kw_j: HashSet<String> = cards[j]
+                        .keywords
+                        .iter()
+                        .map(|k| k.trim().to_ascii_lowercase())
+                        .filter(|k| k.chars().count() >= 2)
+                        .collect();
+                    let shared: Vec<String> = kw_i.intersection(&kw_j).cloned().collect();
+                    let ta = format!("{} {}", cards[i].title, cards[i].summary);
+                    let tb = format!("{} {}", cards[j].title, cards[j].summary);
+                    let jac = jaccard_tokens(&ta, &tb);
+                    if shared.len() >= 2 || jac >= 0.34 {
+                        let note = if !shared.is_empty() {
+                            format!("shared: {}", shared.join(", "))
+                        } else {
+                            "semantic link".to_string()
+                        };
+                        if self
+                            .add_tunnel(&cards[i].id, &cards[j].id, TunnelRelation::Related, Some(&note))
+                            .is_ok()
+                        {
+                            *links_per_card.entry(cards[i].id.clone()).or_insert(0) += 1;
+                            *links_per_card.entry(cards[j].id.clone()).or_insert(0) += 1;
+                            report.created_tunnels += 1;
+                        }
+                    }
+                }
+            }
+        }
+
         // 4. Refresh L1 briefs
         for w in &wings {
             let brief = self.build_l1_brief(w)?;

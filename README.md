@@ -6,7 +6,7 @@
 
 ## 直接安装到 DeepSeek Harness (DSH)
 
-### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.7`）
+### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.8`）
 
 ```bash
 # 桌面端 (desktop profile)
@@ -40,18 +40,22 @@ dsh plugin --profile desktop add link:/run/media/xiaoxin/Data/dsh/dsh-memory-x
   - **自动注入轨**：新会话自动挂载 ~400 tokens L1 项目一页纸简报 + 每轮用户消息高置信（score >= 3.0）相关经验自动召回 + 压缩结束（`compaction/end`）自动重注入工作快照，System Prompt 模板字节恒定不破坏 KV-Cache。
   - **Agent 按需深查轨**：Agent 可随时调用 `memory_recall` / `memory_code`（Boa JS 沙箱多跳/L3 原文深查）与 `memory_write`（结构化写入）。
 - **100% 全自动后台自进化与归档**：零人工操作，实时自动提炼自然语言踩坑/决策/最佳实践，空闲 60s 或每 5 轮自动触发去重合并、双时态淘汰、跨项目晋升、异常/低价值陈旧噪音自动归档与 Vault 同步。
+- **Obsidian 式双向链接 + 原子笔记 + 交互式星系图谱（Galaxy Graph）**：
+  - 支持 `[[wikilinks]]` 语法与语义关键词/相同 Room 自动星图关联，生成带 YAML Frontmatter、出链与反向链接（Backlinks）的原子 Markdown 笔记（`~/.memoryx/vault/<wing>/notes/<id>.md`）。
+  - DSH 控制台新增「**星系图谱**」与「**笔记与宫殿**」视图，支持自由拖拽平移缩放、按展厅/Agent 平台着色与筛选、悬停邻域高亮与点击节点直达双向链接。
+- **全链路 Agent 平台来源标注（`source_host`）**：所有记忆与 L3 抽屉统一标注来源平台（`DSH`、`Antigravity`、`Claude Code`、`Cursor`、`Codex`），在 L1 简报、自动召回、`memory_recall`/`memory_code` 与图谱卡片中清晰标识，方便多宿主协作无缝识别上下文出处。
 - **原生内嵌 DSH 控制台（零额外端口）**：直接嵌入 DSH **左侧边栏（MemoryX）** 与 **会话顶部标签栏（记忆中枢）**，走 DSH 同源连接代理，桌面端、Web 端与手机远程访问开箱即用。
 
 ---
 
-## 接入 Claude Code / Cursor / Antigravity（共享同一大脑）
+## 接入 Antigravity / Claude Code / Cursor（共享同一大脑）
 
-使用 `~/.memoryx/bin/memoryx-linux-x64`（或本地编译的 `./target/release/memoryx`）生成各宿主 MCP 配置：
+使用 `~/.memoryx/bin/memoryx-linux-x64`（或本地编译的 `./target/release/memoryx`）生成各宿主带平台来源标识的 MCP 配置：
 
 ```bash
+memoryx setup antigravity
 memoryx setup claude-code
 memoryx setup cursor
-memoryx setup antigravity
 memoryx setup dsh
 ```
 

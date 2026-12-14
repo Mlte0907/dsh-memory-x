@@ -2,14 +2,14 @@ import type { MemoryXClient } from './daemon-client.js'
 import type { MemoryXConfig, ToolDefinition, ToolRunContext } from './types.js'
 
 const CODE_MODE_DTS_COMPACT = `declare const mem: {
-  search(query: string, opts?: { wing?: string; room?: string; hall?: "atlas"|"decisions"|"pitfalls"|"golden_cases"|"profile"|"episodes"; limit?: number; include_global?: boolean; include_superseded?: boolean }): Array<{ id: string; wing_slug: string; hall: string; title: string; summary: string; body: string; cause?: string; outcome?: string; prevention?: string; drawer_id?: string; score: number }>;
+  search(query: string, opts?: { wing?: string; room?: string; hall?: "atlas"|"decisions"|"pitfalls"|"golden_cases"|"profile"|"episodes"; limit?: number; include_global?: boolean; include_superseded?: boolean }): Array<{ id: string; wing_slug: string; hall: string; source_host: string; title: string; summary: string; body: string; cause?: string; outcome?: string; prevention?: string; drawer_id?: string; score: number }>;
   brief(wing?: string): { wing_slug: string; brief_markdown: string; est_tokens: number };
-  drawer(id: string, maxChars?: number): { id: string; content: string; truncated: boolean } | null;
+  drawer(id: string, maxChars?: number): { id: string; source_host: string; content: string; truncated: boolean } | null;
   tunnels(memoryId: string): Array<{ from_memory_id: string; to_memory_id: string; relation: string; note?: string }>;
-  timeline(opts?: { wing?: string; hall?: string; limit?: number }): Array<{ id: string; hall: string; title: string; summary: string; updated_at: string }>;
+  timeline(opts?: { wing?: string; hall?: string; limit?: number }): Array<{ id: string; hall: string; source_host: string; title: string; summary: string; updated_at: string }>;
   wings(): Array<{ slug: string; name: string }>;
   stats(): { active_memories_count: number; drawers_count: number; est_tokens_saved: number };
-  save(input: { hall: string; title: string; summary: string; body?: string; wing?: string; room?: string; cause?: string; outcome?: string; prevention?: string; supersedes_id?: string }): { id: string; wing_slug: string; title: string };
+  save(input: { hall: string; title: string; summary: string; body?: string; wing?: string; room?: string; source_host?: string; cause?: string; outcome?: string; prevention?: string; supersedes_id?: string }): { id: string; wing_slug: string; source_host: string; title: string };
 };`
 
 function resolveExecCwd(exec: ToolRunContext): string | undefined {
@@ -58,6 +58,7 @@ export function buildMemoryTools(client: MemoryXClient, config: MemoryXConfig): 
               id?: string
               wing_slug?: string
               hall?: string
+              source_host?: string
               title?: string
               summary?: string
               cause?: string | null
@@ -74,7 +75,7 @@ export function buildMemoryTools(client: MemoryXClient, config: MemoryXConfig): 
         for (const h of hits) {
           const m = h.memory ?? {}
           lines.push(
-            `- [${m.id ?? '?'} | ${m.wing_slug ?? '?'}:${m.hall ?? '?'} | score=${Number(h.score ?? 0).toFixed(2)}] **${m.title ?? ''}**: ${m.summary ?? ''}`,
+            `- [${m.id ?? '?'} | ${m.wing_slug ?? '?'}:${m.hall ?? '?'} | via ${m.source_host ?? 'dsh'} | score=${Number(h.score ?? 0).toFixed(2)}] **${m.title ?? ''}**: ${m.summary ?? ''}`,
           )
           if (m.cause) lines.push(`  Cause: ${m.cause}`)
           if (m.prevention) lines.push(`  Prevention: ${m.prevention}`)
@@ -125,11 +126,11 @@ export function buildMemoryTools(client: MemoryXClient, config: MemoryXConfig): 
     output: {
       schema: { type: 'object' },
       render: (_args, value) => {
-        const card = value as { id?: string; wing_slug?: string; hall?: string; title?: string }
+        const card = value as { id?: string; wing_slug?: string; hall?: string; source_host?: string; title?: string }
         return [
           {
             type: 'text',
-            text: `MemoryX saved [${card?.id ?? '?'}] to ${card?.wing_slug ?? '?'}/${card?.hall ?? '?'}: ${card?.title ?? ''}`,
+            text: `MemoryX saved [${card?.id ?? '?'}] (via ${card?.source_host ?? 'dsh'}) to ${card?.wing_slug ?? '?'}/${card?.hall ?? '?'}: ${card?.title ?? ''}`,
           },
         ]
       },
@@ -150,6 +151,7 @@ export function buildMemoryTools(client: MemoryXClient, config: MemoryXConfig): 
         prevention: typeof a.prevention === 'string' ? a.prevention : undefined,
         supersedes_id: typeof a.supersedes_id === 'string' ? a.supersedes_id : undefined,
         session_id: resolveSessionId(exec),
+        source_host: 'dsh',
       })
     },
   }

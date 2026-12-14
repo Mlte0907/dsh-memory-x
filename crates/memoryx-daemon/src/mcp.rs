@@ -33,21 +33,31 @@ pub struct McpContext {
     pub store: MemoryStore,
     pub vault_dir: PathBuf,
     pub default_cwd: Option<String>,
+    pub source_host: String,
 }
 
 impl McpContext {
-    pub fn open(default_cwd: Option<String>) -> Result<Self, Box<dyn std::error::Error>> {
+    pub fn open(
+        default_cwd: Option<String>,
+        source_host: Option<String>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let store = MemoryStore::open(paths::db_path())?;
         Ok(Self {
             store,
             vault_dir: paths::vault_dir(),
             default_cwd,
+            source_host: memoryx_core::normalize_source_host(
+                source_host.as_deref().unwrap_or("mcp"),
+            ),
         })
     }
 }
 
-pub fn run_mcp_stdio(default_cwd: Option<String>) -> Result<(), Box<dyn std::error::Error>> {
-    let ctx = McpContext::open(default_cwd)?;
+pub fn run_mcp_stdio(
+    default_cwd: Option<String>,
+    source_host: Option<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let ctx = McpContext::open(default_cwd, source_host)?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -158,6 +168,7 @@ pub fn mcp_tools_schema() -> Vec<Value> {
                     "room": { "type": "string", "description": "Sub-topic/module room (e.g. auth, build, hooks)." },
                     "keywords": { "type": "array", "items": { "type": "string" } },
                     "cause": { "type": "string", "description": "Root cause (for pitfalls/decisions)." },
+                    "source_host": { "type": "string", "description": "Origin agent platform (e.g. dsh, antigravity, claude-code, cursor)." },
                     "outcome": { "type": "string", "description": "Observed result." },
                     "prevention": { "type": "string", "description": "Rule to prevent recurrence." },
                     "supersedes_id": { "type": "string", "description": "Optional older memory ID replaced by this update." }
@@ -264,10 +275,11 @@ fn exec_recall(ctx: &McpContext, args: &Value) -> Result<String, String> {
     for h in hits {
         let m = h.memory;
         let mut line = format!(
-            "- [{} | {}:{} | score={:.2}] **{}**: {}",
+            "- [{} | {}:{} | via {} | score={:.2}] **{}**: {}",
             m.id,
             m.wing_slug,
             m.hall.as_str(),
+            m.source_host,
             h.score,
             m.title,
             m.summary
@@ -339,7 +351,12 @@ fn exec_write(ctx: &McpContext, args: &Value) -> Result<String, String> {
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned),
             drawer_id: None,
-            source_host: Some("mcp".to_string()),
+            source_host: Some(
+                args.get("source_host")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| ctx.source_host.clone()),
+            ),
             session_id: None,
             importance: None,
             confidence: None,
@@ -353,8 +370,9 @@ fn exec_write(ctx: &McpContext, args: &Value) -> Result<String, String> {
 
     let _ = sync_vault(&ctx.store, &ctx.vault_dir);
     Ok(format!(
-        "Saved `{}` into `{}/{}`: {}",
+        "Saved `{}` (via `{}`) into `{}/{}`: {}",
         card.id,
+        card.source_host,
         card.wing_slug,
         card.hall.as_str(),
         card.title
@@ -451,6 +469,7 @@ mod tests {
             store,
             vault_dir: dir.path().join("vault"),
             default_cwd: None,
+            source_host: "antigravity".to_string(),
         };
 
         // initialize
@@ -497,10 +516,9 @@ mod tests {
         )
         .unwrap();
         let r_v: Value = serde_json::from_str(&r_raw).unwrap();
-        assert!(r_v["result"]["content"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("Never mutate configEditor"));
+        let r_txt = r_v["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(r_txt.contains("Never mutate configEditor"));
+        assert!(r_txt.contains("via antigravity"));
 
         // memory_code
         let c_raw = process_mcp_line(

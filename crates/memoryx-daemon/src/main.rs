@@ -32,6 +32,8 @@ enum Commands {
     Mcp {
         #[arg(long)]
         cwd: Option<String>,
+        #[arg(long, env = "MEMORYX_SOURCE_HOST", default_value = "mcp")]
+        host: String,
     },
     /// Print L0 + L1 one-page brief for a project wing or workspace
     Brief {
@@ -80,6 +82,8 @@ enum Commands {
         prevention: Option<String>,
         #[arg(long)]
         supersedes_id: Option<String>,
+        #[arg(long, default_value = "cli")]
+        host: String,
     },
     /// Execute a sandboxed Code Mode JS script against `mem`
     Code {
@@ -130,8 +134,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Daemon { bind, port } => {
             daemon::run_daemon(&bind, port).await?;
         }
-        Commands::Mcp { cwd } => {
-            mcp::run_mcp_stdio(cwd)?;
+        Commands::Mcp { cwd, host } => {
+            mcp::run_mcp_stdio(cwd, Some(host))?;
         }
         Commands::Brief { wing, cwd } => {
             let store = MemoryStore::open(paths::db_path())?;
@@ -175,6 +179,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             outcome,
             prevention,
             supersedes_id,
+            host,
         } => {
             let store = MemoryStore::open(paths::db_path())?;
             let card = store.save_memory(SaveMemoryInput {
@@ -190,7 +195,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 outcome,
                 prevention,
                 drawer_id: None,
-                source_host: Some("cli".to_string()),
+                source_host: Some(host),
                 session_id: None,
                 importance: None,
                 confidence: None,
@@ -240,14 +245,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 HostTarget::ClaudeCode => {
                     println!("# Add MemoryX Code-Mode-over-MCP to Claude Code:");
-                    println!("claude mcp add memoryx -- \"{exe}\" mcp --cwd .");
+                    println!("claude mcp add memoryx -e MEMORYX_SOURCE_HOST=claude-code -- \"{exe}\" mcp --host claude-code --cwd .");
                 }
                 HostTarget::Cursor => {
                     let snippet = serde_json::json!({
                         "mcpServers": {
                             "memoryx": {
                                 "command": exe,
-                                "args": ["mcp"]
+                                "args": ["mcp", "--host", "cursor"],
+                                "env": { "MEMORYX_SOURCE_HOST": "cursor" }
                             }
                         }
                     });
@@ -258,11 +264,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "mcpServers": {
                             "memoryx": {
                                 "command": exe,
-                                "args": ["mcp"]
+                                "args": ["mcp", "--host", "antigravity"],
+                                "env": { "MEMORYX_SOURCE_HOST": "antigravity" }
                             }
                         }
                     });
-                    println!("# Add to Antigravity MCP config:\n{}", serde_json::to_string_pretty(&snippet)?);
+                    println!("# Add to ~/.gemini/config/mcp_config.json:\n{}", serde_json::to_string_pretty(&snippet)?);
                 }
             }
         }
