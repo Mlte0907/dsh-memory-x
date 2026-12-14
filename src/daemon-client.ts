@@ -1,0 +1,453 @@
+import { spawn, type ChildProcess } from 'node:child_process'
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { LoggerLike, MemoryXConfig } from './types.js'
+
+const DEFAULT_RELEASE_REPO = 'Mlte0907/dsh-memory-x'
+
+export interface BriefResponse {
+  wing_slug: string
+  brief_markdown: string
+  combined: string
+  est_tokens: number
+}
+
+export interface RecallResponse {
+  ok: boolean
+  count: number
+  hits: Array<{
+    score: number
+    memory: {
+      id: string
+      wing_slug: string
+      room_slug: string
+      hall: string
+      title: string
+      summary: string
+      cause?: string | null
+      outcome?: string | null
+      prevention?: string | null
+      drawer_id?: string | null
+      status: string
+    }
+  }>
+}
+
+export interface CodeModeResponse {
+  ok: boolean
+  value: unknown
+  logs: string[]
+  truncated: boolean
+  elapsed_ms: number
+}
+
+export interface CompactSnapshotResponse {
+  ok: boolean
+  wing_slug: string
+  snapshot_markdown: string
+  est_tokens: number
+}
+
+export function readPackageVersion(): string {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url))
+    const pkgPath = path.resolve(here, '..', 'package.json')
+    const parsed = JSON.parse(readFileSync(pkgPath, 'utf8')) as { version?: unknown }
+    if (typeof parsed.version === 'string' && parsed.version.trim()) {
+      return parsed.version.trim()
+    }
+  } catch {
+    // Fallback below.
+  }
+  return '0.1.0-beta.1'
+}
+
+export function platformAssetName(): string {
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  return `memoryx-${process.platform}-${process.arch}${ext}`
+}
+
+export function resolveMemoryxHome(config: MemoryXConfig): string {
+  const override = config.memoryxHome?.trim() || process.env.MEMORYX_HOME?.trim()
+  if (override) return override
+  const homeDir = process.env.HOME || process.env.USERPROFILE || ''
+  return path.join(homeDir, '.memoryx')
+}
+
+export function findExistingMemoryxBinary(config: MemoryXConfig): string | null {
+  if (config.binaryPath && existsSync(config.binaryPath)) {
+    return config.binaryPath
+  }
+  const envBin = process.env.MEMORYX_BIN
+  if (envBin && existsSync(envBin)) {
+    return envBin
+  }
+
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const repoRoot = path.resolve(here, '..')
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  const asset = platformAssetName()
+  const memHome = resolveMemoryxHome(config)
+
+  const candidates = [
+    path.join(repoRoot, 'target', 'release', `memoryx${ext}`),
+    path.join(repoRoot, 'target', 'debug', `memoryx${ext}`),
+    path.join(repoRoot, 'bin', `memoryx${ext}`),
+    path.join(repoRoot, 'bin', asset),
+    path.join(memHome, 'bin', asset),
+    path.join(memHome, 'bin', `memoryx${ext}`),
+  ]
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate
+    }
+  }
+
+  const pathVar = process.env.PATH || ''
+  for (const dir of pathVar.split(path.delimiter)) {
+    if (!dir) continue
+    const candidate = path.join(dir, `memoryx${ext}`)
+    if (existsSync(candidate)) {
+      return candidate
+    }
+  }
+
+  return null
+}
+
+export function resolveMemoryxBinary(config: MemoryXConfig): string {
+  const existing = findExistingMemoryxBinary(config)
+  if (existing) return existing
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  return `memoryx${ext}`
+}
+
+export class MemoryXClient {
+  private baseUrl: string
+  private readonly port: number
+  private readonly autoStart: boolean
+  private readonly autoDownload: boolean
+  private readonly releaseRepo: string
+  private readonly config: MemoryXConfig
+  private readonly memoryxHome: string
+  private readonly logger: LoggerLike
+  private binary: string | null
+  private spawnedChild: ChildProcess | undefined
+  private startPromise: Promise<boolean> | undefined
+  private downloadPromise: Promise<string | null> | undefined
+
+  constructor(config: MemoryXConfig, logger: LoggerLike) {
+    this.config = config
+    this.port = config.port ?? 37890
+    this.baseUrl = `http://127.0.0.1:${this.port}`
+    this.autoStart = config.autoStartDaemon ?? true
+    this.autoDownload = config.autoDownloadBinary ?? true
+    this.releaseRepo = config.releaseRepo?.trim() || DEFAULT_RELEASE_REPO
+    this.memoryxHome = resolveMemoryxHome(config)
+    this.binary = findExistingMemoryxBinary(config)
+    this.logger = logger
+  }
+
+  getUrl(): string {
+    return this.baseUrl
+  }
+
+  private discoveryBaseUrl(): string | undefined {
+    try {
+      const infoPath = path.join(this.memoryxHome, 'daemon.json')
+      if (!existsSync(infoPath)) return undefined
+      const parsed = JSON.parse(readFileSync(infoPath, 'utf8')) as { base_url?: unknown }
+      if (typeof parsed.base_url === 'string' && parsed.base_url.startsWith('http://')) {
+        return parsed.base_url
+      }
+    } catch {
+      // Ignore stale or unreadable discovery file.
+    }
+    return undefined
+  }
+
+  async isHealthy(timeoutMs = 300): Promise<boolean> {
+    const candidates = [this.baseUrl]
+    const discovered = this.discoveryBaseUrl()
+    if (discovered && discovered !== this.baseUrl) {
+      candidates.unshift(discovered)
+    }
+    for (const url of candidates) {
+      try {
+        const res = await fetch(`${url}/health`, {
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        if (res.ok) {
+          this.baseUrl = url
+          return true
+        }
+      } catch {
+        // Try next candidate.
+      }
+    }
+    return false
+  }
+
+  async ensureReady(budgetMs = 2500): Promise<boolean> {
+    if (await this.isHealthy(250)) return true
+    if (!this.autoStart) return false
+    if (this.startPromise) return this.startPromise
+
+    this.startPromise = this.spawnAndWait(budgetMs).finally(() => {
+      this.startPromise = undefined
+    })
+    return this.startPromise
+  }
+
+  private async ensureBinary(): Promise<string | null> {
+    this.binary = findExistingMemoryxBinary(this.config)
+    if (this.binary) return this.binary
+    if (!this.autoDownload) return null
+    if (this.downloadPromise) return this.downloadPromise
+
+    this.downloadPromise = this.downloadReleaseBinary().finally(() => {
+      this.downloadPromise = undefined
+    })
+    return this.downloadPromise
+  }
+
+  private async downloadReleaseBinary(): Promise<string | null> {
+    const asset = platformAssetName()
+    const version = readPackageVersion()
+    const binDir = path.join(this.memoryxHome, 'bin')
+    const targetPath = path.join(binDir, asset)
+    const tmpPath = `${targetPath}.tmp-${process.pid}`
+
+    const urls = [
+      `https://github.com/${this.releaseRepo}/releases/download/v${version}/${asset}`,
+      `https://github.com/${this.releaseRepo}/releases/latest/download/${asset}`,
+    ]
+
+    for (const url of urls) {
+      try {
+        this.logger.info(`[dsh-memory-x] downloading MemoryX binary from ${url}`)
+        const res = await fetch(url, {
+          redirect: 'follow',
+          signal: AbortSignal.timeout(45_000),
+        })
+        if (!res.ok) {
+          this.logger.warn(`[dsh-memory-x] download HTTP ${res.status} for ${url}`)
+          continue
+        }
+        const buf = Buffer.from(await res.arrayBuffer())
+        if (buf.byteLength < 1024) {
+          this.logger.warn(`[dsh-memory-x] downloaded asset too small (${buf.byteLength} bytes)`)
+          continue
+        }
+        mkdirSync(binDir, { recursive: true })
+        writeFileSync(tmpPath, buf)
+        if (process.platform !== 'win32') {
+          chmodSync(tmpPath, 0o755)
+        }
+        renameSync(tmpPath, targetPath)
+        this.binary = targetPath
+        this.logger.info(`[dsh-memory-x] MemoryX binary installed to ${targetPath}`)
+        return targetPath
+      } catch (err) {
+        this.logger.warn(
+          `[dsh-memory-x] failed downloading ${url}: ${err instanceof Error ? err.message : String(err)}`,
+        )
+      }
+    }
+
+    return null
+  }
+
+  private async spawnAndWait(budgetMs: number): Promise<boolean> {
+    try {
+      const bin = await this.ensureBinary()
+      if (!bin) {
+        this.logger.warn(
+          `[dsh-memory-x] memoryx binary not found and auto-download failed; set binaryPath or MEMORYX_BIN.`,
+        )
+        return false
+      }
+
+      const env = { ...process.env }
+      if (this.memoryxHome) env.MEMORYX_HOME = this.memoryxHome
+
+      const child = spawn(bin, ['daemon', '--port', String(this.port)], {
+        stdio: 'ignore',
+        detached: false,
+        env,
+      })
+      child.on('error', (err) => {
+        this.logger.warn(`[dsh-memory-x] failed to spawn ${bin}: ${err.message}`)
+      })
+      child.on('exit', () => {
+        if (this.spawnedChild === child) {
+          this.spawnedChild = undefined
+        }
+      })
+      this.spawnedChild = child
+
+      const deadline = Date.now() + budgetMs
+      while (Date.now() < deadline) {
+        if (await this.isHealthy(200)) {
+          this.logger.info(`[dsh-memory-x] MemoryX daemon ready at ${this.baseUrl}`)
+          return true
+        }
+        await new Promise((r) => setTimeout(r, 60))
+      }
+      return await this.isHealthy(250)
+    } catch (err) {
+      this.logger.warn(
+        `[dsh-memory-x] daemon auto-start error: ${err instanceof Error ? err.message : String(err)}`,
+      )
+      return false
+    }
+  }
+
+  private async request<T>(
+    endpoint: string,
+    init?: RequestInit,
+    timeoutMs = 2500,
+  ): Promise<T> {
+    const ok = await this.ensureReady(Math.min(timeoutMs, 2500))
+    if (!ok) {
+      throw new Error(`MemoryX daemon is unreachable at ${this.baseUrl}`)
+    }
+    const res = await fetch(`${this.baseUrl}${endpoint}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(init?.headers ?? {}),
+      },
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) {
+      const text = await res.text().catch(() => '')
+      throw new Error(`MemoryX HTTP ${res.status}: ${text}`)
+    }
+    return (await res.json()) as T
+  }
+
+  async getBrief(cwd?: string, wing?: string, timeoutMs = 750): Promise<BriefResponse | null> {
+    try {
+      const params = new URLSearchParams()
+      if (wing) params.set('wing', wing)
+      if (cwd) params.set('cwd', cwd)
+      return await this.request<BriefResponse>(`/api/brief?${params.toString()}`, { method: 'GET' }, timeoutMs)
+    } catch {
+      return null
+    }
+  }
+
+  async recall(body: {
+    query: string
+    wing_slug?: string
+    cwd?: string
+    hall?: string
+    limit?: number
+    include_superseded?: boolean
+    session_id?: string
+  }): Promise<RecallResponse> {
+    return this.request<RecallResponse>('/api/recall', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  }
+
+  async save(body: {
+    wing_slug?: string
+    cwd?: string
+    room_slug?: string
+    hall: string
+    title: string
+    summary: string
+    body?: string
+    keywords?: string[]
+    cause?: string
+    outcome?: string
+    prevention?: string
+    supersedes_id?: string
+    session_id?: string
+    source_host?: string
+  }): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/save', {
+      method: 'POST',
+      body: JSON.stringify({ source_host: 'dsh', ...body }),
+    })
+  }
+
+  async runCode(body: {
+    script: string
+    wing_slug?: string
+    cwd?: string
+    allow_write?: boolean
+  }): Promise<CodeModeResponse> {
+    return this.request<CodeModeResponse>('/api/code', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  }
+
+  async capture(body: {
+    wing_slug?: string
+    cwd?: string
+    session_id: string
+    user_text?: string
+    assistant_text?: string
+    distill?: boolean
+  }): Promise<void> {
+    await this.request('/api/capture', {
+      method: 'POST',
+      body: JSON.stringify({ source_host: 'dsh', ...body }),
+    })
+  }
+
+  async compactStart(body: {
+    wing_slug?: string
+    cwd?: string
+    session_id: string
+    summary_text?: string
+  }): Promise<void> {
+    await this.request('/api/compact/start', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  }
+
+  async compactSnapshot(body: {
+    wing_slug?: string
+    cwd?: string
+    session_id: string
+  }): Promise<CompactSnapshotResponse | null> {
+    try {
+      return await this.request<CompactSnapshotResponse>('/api/compact/snapshot', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      })
+    } catch {
+      return null
+    }
+  }
+
+  async dispose(): Promise<void> {
+    const child = this.spawnedChild
+    this.spawnedChild = undefined
+    if (!child || child.killed) return
+    child.kill('SIGTERM')
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        try {
+          child.kill('SIGKILL')
+        } catch {
+          // ignore
+        }
+        resolve()
+      }, 1500)
+      child.once('exit', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+  }
+}

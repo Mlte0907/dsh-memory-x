@@ -1,0 +1,286 @@
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import {
+  apply,
+  findExistingMemoryxBinary,
+  platformAssetName,
+  SECTION_NAME,
+  SECTION_TEXT,
+  VARIABLE_NAME,
+  resolveMemoryxBinary,
+} from '../dist/index.mjs'
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.unref()
+    srv.on('error', reject)
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address()
+      const port = typeof addr === 'object' && addr ? addr.port : 0
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+function createMockCordisHost() {
+  const listeners = new Map()
+  const effects = []
+  const registeredTools = new Map()
+  const variables = new Map()
+  const sections = []
+
+  const makeCtx = () => ({
+    logger: () => ({
+      info: () => {},
+      warn: () => {},
+      debug: () => {},
+      error: () => {},
+    }),
+    tools: {
+      register(def) {
+        registeredTools.set(def.name, def)
+        return () => registeredTools.delete(def.name)
+      },
+    },
+    systemPrompt: {
+      variable(name, provider) {
+        variables.set(name, provider)
+        return () => variables.delete(name)
+      },
+      section(def) {
+        sections.push(def)
+        return () => {
+          const i = sections.indexOf(def)
+          if (i !== -1) sections.splice(i, 1)
+        }
+      },
+    },
+    on(event, fn) {
+      if (!listeners.has(event)) listeners.set(event, [])
+      listeners.get(event).push(fn)
+      return () => {
+        const arr = listeners.get(event) ?? []
+        const idx = arr.indexOf(fn)
+        if (idx !== -1) arr.splice(idx, 1)
+      }
+    },
+    effect(fn) {
+      const disposer = fn()
+      if (typeof disposer === 'function') effects.push(disposer)
+      return () => {}
+    },
+  })
+
+  const rootCtx = makeCtx()
+
+  async function emit(event, ...args) {
+    const arr = [...(listeners.get(event) ?? [])]
+    for (const fn of arr) {
+      await fn(...args)
+    }
+  }
+
+  async function disposeAll() {
+    for (const d of effects) {
+      await d()
+    }
+  }
+
+  return {
+    rootCtx,
+    makeAgentCtx: makeCtx,
+    registeredTools,
+    variables,
+    sections,
+    emit,
+    disposeAll,
+  }
+}
+
+test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', async (t) => {
+  const binPath = resolveMemoryxBinary({})
+  if (!existsSync(binPath)) {
+    t.skip(`memoryx binary not built yet at ${binPath}`)
+    return
+  }
+
+  const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'memoryx-e2e-'))
+  const workspaceDir = mkdtempSync(path.join(os.tmpdir(), 'memoryx-ws-'))
+  const port = await getFreePort()
+  const host = createMockCordisHost()
+
+  try {
+    apply(host.rootCtx, {
+      binaryPath: binPath,
+      port,
+      autoStartDaemon: true,
+      firstAssemblyBudgetMs: 2000,
+      autoDistill: true,
+      reinjectAfterCompact: true,
+      codeModeAllowWrite: true,
+      memoryxHome: tmpHome,
+    })
+
+    // Wait briefly for tools registration and daemon startup
+    assert.equal(host.registeredTools.size, 3)
+    assert.deepEqual([...host.registeredTools.keys()], [
+      'memory_recall',
+      'memory_write',
+      'memory_code',
+    ])
+
+    // Save a pitfall containing `{{double_braces}}` to prove template injection safety
+    const writeTool = host.registeredTools.get('memory_write')
+    const writeRes = await writeTool.execute(
+      {
+        hall: 'pitfalls',
+        title: 'Never put {{double_braces}} directly inside section text',
+        summary: 'Put dynamic memory inside systemPrompt.variable instead of section text.',
+        cause: 'DSH throws on unknown {{name}} inside section text',
+        prevention: 'Use variable substitution {{memoryx_brief}}',
+        keywords: ['systemPrompt', 'braces', 'dsh'],
+      },
+      { cwd: workspaceDir, session: { id: 'sess-e2e-1', header: { cwd: workspaceDir } } },
+    )
+    const renderedWrite = writeTool.output.render({}, writeRes)
+    assert.match(renderedWrite[0].text, /MemoryX saved/)
+
+    // Trigger agent/created and system-prompt/assemble (turn 1)
+    const agentCtx = host.makeAgentCtx()
+    await host.emit('agent/created', {
+      agent: {
+        session: { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
+        ctx: agentCtx,
+      },
+    })
+
+    const assembly = { variables: {}, sections: [] }
+    await host.emit('system-prompt/assemble', assembly, {})
+    assert.ok(assembly.variables[VARIABLE_NAME].includes('L1 Project Brief'))
+    assert.ok(assembly.variables[VARIABLE_NAME].includes('{{double_braces}}'))
+    const sec = assembly.sections.find((s) => s.name === SECTION_NAME)
+    assert.ok(sec)
+    assert.equal(sec.text, SECTION_TEXT)
+
+    // Test memory_recall + output.render
+    const recallTool = host.registeredTools.get('memory_recall')
+    const recallVal = await recallTool.execute(
+      { query: 'double_braces section', limit: 5 },
+      { cwd: workspaceDir, session: { id: 'sess-e2e-1', header: { cwd: workspaceDir } } },
+    )
+    const renderedRecall = recallTool.output.render({}, recallVal)
+    assert.match(renderedRecall[0].text, /Never put \{\{double_braces\}\}/)
+
+    // Test memory_code sandboxed execution
+    const codeTool = host.registeredTools.get('memory_code')
+    const codeVal = await codeTool.execute(
+      {
+        script:
+          'const h = mem.search("double_braces", { limit: 3 }); return h.map(x => x.hall);',
+      },
+      { cwd: workspaceDir, session: { id: 'sess-e2e-1', header: { cwd: workspaceDir } } },
+    )
+    assert.equal(codeVal.ok, true)
+    assert.deepEqual(codeVal.value, ['pitfalls'])
+
+    // Test turn capture + compaction recovery snapshot
+    await host.emit(
+      'session/event',
+      { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
+      { type: 'message/user', data: { role: 'user', text: '记住：默认优先用 Rust 实现核心检索。' } },
+    )
+    await host.emit(
+      'session/event',
+      { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
+      {
+        type: 'message/assistant',
+        data: { role: 'assistant', text: '踩坑：Rust 编译好之后要同步更新 dist/index.mjs。' },
+      },
+    )
+    await host.emit('agent/turn-stopping', {
+      agent: { session: { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } } },
+    })
+
+    // Wait briefly for async turn capture
+    await new Promise((r) => setTimeout(r, 250))
+
+    await host.emit(
+      'session/event',
+      { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
+      { type: 'compaction/start', data: { summary: 'Checkpoint before compaction' } },
+    )
+    await host.emit(
+      'session/event',
+      { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
+      { type: 'compaction/end', data: {} },
+    )
+
+    // Wait for snapshot refresh and verify next prompt assembly recovers working memory
+    await new Promise((r) => setTimeout(r, 250))
+    const assemblyAfterCompact = { variables: {}, sections: [] }
+    await host.emit('system-prompt/assemble', assemblyAfterCompact, {})
+    assert.ok(assemblyAfterCompact.variables[VARIABLE_NAME].includes('Session Working Memory'))
+
+    // Verify Markdown Vault mirror exists
+    assert.ok(existsSync(path.join(tmpHome, 'vault', 'INDEX.md')))
+
+    // Verify MCP stdio binary works against the same MEMORYX_HOME
+    const mcpProc = spawn(binPath, ['mcp', '--cwd', workspaceDir], {
+      env: { ...process.env, MEMORYX_HOME: tmpHome },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+    const lines = []
+    mcpProc.stdout.on('data', (chunk) => {
+      for (const l of chunk.toString('utf8').split('\n')) {
+        if (l.trim()) lines.push(JSON.parse(l))
+      }
+    })
+    mcpProc.stdin.write(
+      JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }) + '\n',
+    )
+    mcpProc.stdin.write(
+      JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'memory_recall', arguments: { query: 'double_braces' } },
+      }) + '\n',
+    )
+    mcpProc.stdin.end()
+
+    await new Promise((resolve) => mcpProc.on('close', resolve))
+    assert.equal(lines.length, 2)
+    assert.equal(lines[0].result.tools.length, 3)
+    assert.match(lines[1].result.content[0].text, /Never put \{\{double_braces\}\}/)
+
+    await host.emit('session/disposed', {
+      id: 'sess-e2e-1',
+      header: { id: 'sess-e2e-1', cwd: workspaceDir },
+    })
+  } finally {
+    await host.disposeAll()
+    rmSync(tmpHome, { recursive: true, force: true })
+    rmSync(workspaceDir, { recursive: true, force: true })
+  }
+})
+
+test('findExistingMemoryxBinary resolves cached asset inside memoryxHome/bin', () => {
+  const fakeHome = mkdtempSync(path.join(os.tmpdir(), 'memoryx-bin-test-'))
+  try {
+    const binDir = path.join(fakeHome, 'bin')
+    mkdirSync(binDir, { recursive: true })
+    const fakeBin = path.join(binDir, platformAssetName())
+    writeFileSync(fakeBin, '#!/bin/sh\necho ok\n')
+    const resolved = findExistingMemoryxBinary({ memoryxHome: fakeHome })
+    assert.ok(resolved)
+    assert.ok(existsSync(resolved))
+  } finally {
+    rmSync(fakeHome, { recursive: true, force: true })
+  }
+})

@@ -1,0 +1,343 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum MemoryXError {
+    #[error("database error: {0}")]
+    Db(#[from] rusqlite::Error),
+    #[error("serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("invalid argument: {0}")]
+    InvalidArg(String),
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("code sandbox error: {0}")]
+    Sandbox(String),
+}
+
+pub type Result<T> = std::result::Result<T, MemoryXError>;
+
+/// Cognitive halls inside a MemoryX Palace wing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hall {
+    Atlas,
+    Decisions,
+    Pitfalls,
+    GoldenCases,
+    Profile,
+    Episodes,
+}
+
+impl Hall {
+    pub const ALL: [Hall; 6] = [
+        Hall::Atlas,
+        Hall::Decisions,
+        Hall::Pitfalls,
+        Hall::GoldenCases,
+        Hall::Profile,
+        Hall::Episodes,
+    ];
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Hall::Atlas => "atlas",
+            Hall::Decisions => "decisions",
+            Hall::Pitfalls => "pitfalls",
+            Hall::GoldenCases => "golden_cases",
+            Hall::Profile => "profile",
+            Hall::Episodes => "episodes",
+        }
+    }
+
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Hall::Atlas => "项目全景",
+            Hall::Decisions => "核心决策",
+            Hall::Pitfalls => "踩坑档案",
+            Hall::GoldenCases => "优秀案例",
+            Hall::Profile => "偏好与规范",
+            Hall::Episodes => "会话片段",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "atlas" => Ok(Hall::Atlas),
+            "decisions" | "decision" => Ok(Hall::Decisions),
+            "pitfalls" | "pitfall" | "lessons" | "lesson" => Ok(Hall::Pitfalls),
+            "golden_cases" | "golden" | "cases" | "case" => Ok(Hall::GoldenCases),
+            "profile" | "preferences" | "rules" => Ok(Hall::Profile),
+            "episodes" | "episode" => Ok(Hall::Episodes),
+            other => Err(MemoryXError::InvalidArg(format!("unknown hall: {other}"))),
+        }
+    }
+
+    /// Priority weight during recall ranking.
+    pub fn recall_weight(&self) -> f64 {
+        match self {
+            Hall::Pitfalls => 1.18,
+            Hall::GoldenCases => 1.15,
+            Hall::Decisions => 1.12,
+            Hall::Atlas => 1.08,
+            Hall::Profile => 1.05,
+            Hall::Episodes => 0.85,
+        }
+    }
+
+    /// Base Ebbinghaus half-life in days before recall reinforcement.
+    pub fn base_half_life_days(&self) -> f64 {
+        match self {
+            Hall::Profile => 365.0,
+            Hall::Atlas => 180.0,
+            Hall::GoldenCases => 180.0,
+            Hall::Pitfalls => 150.0,
+            Hall::Decisions => 120.0,
+            Hall::Episodes => 30.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryStatus {
+    Active,
+    Superseded,
+    Archived,
+}
+
+impl MemoryStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MemoryStatus::Active => "active",
+            MemoryStatus::Superseded => "superseded",
+            MemoryStatus::Archived => "archived",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "active" => Ok(MemoryStatus::Active),
+            "superseded" => Ok(MemoryStatus::Superseded),
+            "archived" => Ok(MemoryStatus::Archived),
+            other => Err(MemoryXError::InvalidArg(format!("unknown status: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TunnelRelation {
+    Supersedes,
+    SimilarPitfall,
+    ReusablePattern,
+    Related,
+}
+
+impl TunnelRelation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TunnelRelation::Supersedes => "supersedes",
+            TunnelRelation::SimilarPitfall => "similar_pitfall",
+            TunnelRelation::ReusablePattern => "reusable_pattern",
+            TunnelRelation::Related => "related",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "supersedes" => Ok(TunnelRelation::Supersedes),
+            "similar_pitfall" => Ok(TunnelRelation::SimilarPitfall),
+            "reusable_pattern" => Ok(TunnelRelation::ReusablePattern),
+            "related" => Ok(TunnelRelation::Related),
+            other => Err(MemoryXError::InvalidArg(format!("unknown tunnel relation: {other}"))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Wing {
+    pub slug: String,
+    pub name: String,
+    pub repo_remote: Option<String>,
+    pub root_path: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Room {
+    pub wing_slug: String,
+    pub slug: String,
+    pub description: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Drawer {
+    pub id: String,
+    pub wing_slug: String,
+    pub room_slug: String,
+    pub session_id: Option<String>,
+    pub source_host: String,
+    pub role: String,
+    pub content: String,
+    pub content_hash: String,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryCard {
+    pub id: String,
+    pub wing_slug: String,
+    pub room_slug: String,
+    pub hall: Hall,
+    pub title: String,
+    pub summary: String,
+    pub body: String,
+    pub keywords: Vec<String>,
+    pub cause: Option<String>,
+    pub outcome: Option<String>,
+    pub prevention: Option<String>,
+    pub drawer_id: Option<String>,
+    pub source_host: String,
+    pub session_id: Option<String>,
+    pub status: MemoryStatus,
+    pub superseded_by: Option<String>,
+    pub confidence: f64,
+    pub importance: f64,
+    pub strength: f64,
+    pub recall_count: i64,
+    pub valid_from: DateTime<Utc>,
+    pub valid_until: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub last_recalled_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SaveMemoryInput {
+    pub wing_slug: Option<String>,
+    pub cwd: Option<String>,
+    pub room_slug: Option<String>,
+    pub hall: Hall,
+    pub title: String,
+    pub summary: String,
+    pub body: Option<String>,
+    pub keywords: Option<Vec<String>>,
+    pub cause: Option<String>,
+    pub outcome: Option<String>,
+    pub prevention: Option<String>,
+    pub drawer_id: Option<String>,
+    pub source_host: Option<String>,
+    pub session_id: Option<String>,
+    pub importance: Option<f64>,
+    pub confidence: Option<f64>,
+    pub supersedes_id: Option<String>,
+    pub external_embedding: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RecallQuery {
+    pub query: String,
+    pub wing_slug: Option<String>,
+    pub cwd: Option<String>,
+    pub room_slug: Option<String>,
+    pub hall: Option<Hall>,
+    pub limit: Option<usize>,
+    pub include_global: Option<bool>,
+    pub include_superseded: Option<bool>,
+    pub min_score: Option<f64>,
+    pub query_embedding: Option<Vec<f32>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScoreBreakdown {
+    pub fts_rank: Option<usize>,
+    pub vec_rank: Option<usize>,
+    pub rrf: f64,
+    pub scope_boost: f64,
+    pub hall_boost: f64,
+    pub decay_factor: f64,
+    pub final_score: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallHit {
+    pub memory: MemoryCard,
+    pub score: f64,
+    pub breakdown: ScoreBreakdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Tunnel {
+    pub id: String,
+    pub from_memory_id: String,
+    pub to_memory_id: String,
+    pub relation: TunnelRelation,
+    pub note: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectBrief {
+    pub wing_slug: String,
+    pub brief_markdown: String,
+    pub est_tokens: usize,
+    pub generated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureTurnInput {
+    pub wing_slug: Option<String>,
+    pub cwd: Option<String>,
+    pub room_slug: Option<String>,
+    pub session_id: String,
+    pub source_host: Option<String>,
+    pub user_text: Option<String>,
+    pub assistant_text: Option<String>,
+    pub distill: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CaptureResult {
+    pub wing_slug: String,
+    pub drawer_ids: Vec<String>,
+    pub distilled_memory_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ConsolidationReport {
+    pub merged_duplicates: usize,
+    pub superseded_conflicts: usize,
+    pub promoted_global: usize,
+    pub created_tunnels: usize,
+    pub refreshed_briefs: usize,
+    pub vault_files_written: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrainStats {
+    pub wings_count: i64,
+    pub rooms_count: i64,
+    pub drawers_count: i64,
+    pub active_memories_count: i64,
+    pub superseded_memories_count: i64,
+    pub archived_memories_count: i64,
+    pub tunnels_count: i64,
+    pub total_recalls: i64,
+    pub est_tokens_saved: i64,
+    pub hall_counts: Vec<(String, i64)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CodeModeResult {
+    pub ok: bool,
+    pub value: serde_json::Value,
+    pub logs: Vec<String>,
+    pub truncated: bool,
+    pub elapsed_ms: u64,
+}

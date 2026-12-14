@@ -1,0 +1,429 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{Html, IntoResponse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use memoryx_core::{
+    estimate_tokens, run_code, sync_vault, CaptureTurnInput, Hall, MemoryStatus, MemoryStore,
+    RecallQuery, SaveMemoryInput,
+};
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tracing::{info, warn};
+
+use crate::paths;
+
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
+
+#[derive(Clone)]
+pub struct DaemonState {
+    pub store: Arc<Mutex<MemoryStore>>,
+    pub vault_dir: PathBuf,
+    pub last_activity_epoch: Arc<AtomicU64>,
+}
+
+impl DaemonState {
+    fn touch(&self) {
+        self.last_activity_epoch
+            .store(now_epoch(), Ordering::Relaxed);
+    }
+}
+
+fn now_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Serialize)]
+struct ErrorPayload {
+    ok: bool,
+    error: String,
+}
+
+fn err_resp(status: StatusCode, msg: impl Into<String>) -> (StatusCode, Json<ErrorPayload>) {
+    (
+        status,
+        Json(ErrorPayload {
+            ok: false,
+            error: msg.into(),
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct BriefQuery {
+    wing: Option<String>,
+    cwd: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct MemoriesQuery {
+    wing: Option<String>,
+    hall: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct CodeRequest {
+    script: String,
+    wing_slug: Option<String>,
+    cwd: Option<String>,
+    allow_write: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct CompactStartRequest {
+    wing_slug: Option<String>,
+    cwd: Option<String>,
+    session_id: String,
+    summary_text: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CompactSnapshotRequest {
+    wing_slug: Option<String>,
+    cwd: Option<String>,
+    session_id: String,
+}
+
+#[derive(Deserialize, Default)]
+struct EvolveRequest {
+    wing_slug: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub pid: u32,
+    pub port: u16,
+    pub base_url: String,
+}
+
+pub async fn run_daemon(bind_host: &str, port: u16) -> Result<(), Box<dyn std::error::Error>> {
+    let db_path = paths::db_path();
+    let vault_dir = paths::vault_dir();
+    let store = MemoryStore::open(&db_path)?;
+    let _ = sync_vault(&store, &vault_dir);
+
+    let state = DaemonState {
+        store: Arc::new(Mutex::new(store)),
+        vault_dir: vault_dir.clone(),
+        last_activity_epoch: Arc::new(AtomicU64::new(now_epoch())),
+    };
+
+    // Background self-evolution consolidation task (idle >= 30 mins).
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(600));
+        loop {
+            interval.tick().await;
+            let idle_secs = now_epoch().saturating_sub(bg_state.last_activity_epoch.load(Ordering::Relaxed));
+            if idle_secs >= 1800 {
+                if let Ok(guard) = bg_state.store.lock() {
+                    match guard.consolidate(None, Some(&bg_state.vault_dir)) {
+                        Ok(rep) if rep.merged_duplicates + rep.superseded_conflicts + rep.promoted_global > 0 => {
+                            info!(?rep, "background consolidation completed");
+                        }
+                        Err(e) => warn!(error = %e, "background consolidation failed"),
+                        _ => {}
+                    }
+                }
+                bg_state.touch();
+            }
+        }
+    });
+
+    let app = Router::new()
+        .route("/", get(get_dashboard))
+        .route("/health", get(get_health))
+        .route("/api/stats", get(get_stats))
+        .route("/api/wings", get(get_wings))
+        .route("/api/memories", get(get_memories))
+        .route("/api/brief", get(get_brief))
+        .route("/api/drawer/:id", get(get_drawer))
+        .route("/api/recall", post(post_recall))
+        .route("/api/save", post(post_save))
+        .route("/api/code", post(post_code))
+        .route("/api/capture", post(post_capture))
+        .route("/api/compact/start", post(post_compact_start))
+        .route("/api/compact/snapshot", post(post_compact_snapshot))
+        .route("/api/evolve", post(post_evolve))
+        .with_state(state);
+
+    let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;
+    let listener = TcpListener::bind(addr).await?;
+    let local_port = listener.local_addr()?.port();
+    let info_file = paths::daemon_info_path();
+    let info = DaemonInfo {
+        pid: std::process::id(),
+        port: local_port,
+        base_url: format!("http://{bind_host}:{local_port}"),
+    };
+    if let Some(p) = info_file.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    let _ = fs::write(&info_file, serde_json::to_string_pretty(&info)?);
+    info!(url = %info.base_url, db = %db_path.display(), "MemoryX daemon listening");
+
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+
+    let _ = fs::remove_file(&info_file);
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn get_dashboard() -> Html<&'static str> {
+    Html(DASHBOARD_HTML)
+}
+
+async fn get_health() -> impl IntoResponse {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "memoryx-daemon",
+        "version": env!("CARGO_PKG_VERSION"),
+        "pid": std::process::id(),
+    }))
+}
+
+async fn get_stats(State(st): State<DaemonState>) -> impl IntoResponse {
+    let guard = st.store.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"));
+    match guard {
+        Ok(g) => match g.get_stats() {
+            Ok(s) => Json(s).into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        },
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn get_wings(State(st): State<DaemonState>) -> impl IntoResponse {
+    let guard = st.store.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"));
+    match guard {
+        Ok(g) => match g.list_wings() {
+            Ok(w) => Json(w).into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        },
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn get_memories(
+    State(st): State<DaemonState>,
+    Query(q): Query<MemoriesQuery>,
+) -> impl IntoResponse {
+    let hall = match q.hall.as_deref().filter(|s| !s.is_empty()) {
+        Some(h) => match Hall::from_str(h) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        },
+        None => None,
+    };
+    let status = match q.status.as_deref().filter(|s| !s.is_empty()) {
+        Some(s) => match MemoryStatus::from_str(s) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        },
+        None => Some(MemoryStatus::Active),
+    };
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let wing = q.wing.as_deref().filter(|s| !s.is_empty());
+
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.list_memories(wing, hall, status, limit) {
+        Ok(list) => Json(list).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn get_brief(State(st): State<DaemonState>, Query(q): Query<BriefQuery>) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.render_wakeup_context(q.wing.as_deref(), q.cwd.as_deref()) {
+        Ok((combined, brief)) => Json(serde_json::json!({
+            "wing_slug": brief.wing_slug,
+            "brief_markdown": brief.brief_markdown,
+            "combined": combined,
+            "est_tokens": estimate_tokens(&combined),
+            "generated_at": brief.generated_at,
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn get_drawer(State(st): State<DaemonState>, Path(id): Path<String>) -> impl IntoResponse {
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.get_drawer(&id) {
+        Ok(Some(d)) => Json(d).into_response(),
+        Ok(None) => err_resp(StatusCode::NOT_FOUND, format!("drawer {id} not found")).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct RecallRequestBody {
+    #[serde(flatten)]
+    query: RecallQuery,
+    session_id: Option<String>,
+}
+
+async fn post_recall(
+    State(st): State<DaemonState>,
+    Json(req): Json<RecallRequestBody>,
+) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.recall(&req.query) {
+        Ok(hits) => {
+            let ids: Vec<String> = hits.iter().map(|h| h.memory.id.clone()).collect();
+            let _ = g.mark_recalled(&ids, req.session_id.as_deref());
+            Json(serde_json::json!({
+                "ok": true,
+                "count": hits.len(),
+                "hits": hits,
+            }))
+            .into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn post_save(
+    State(st): State<DaemonState>,
+    Json(input): Json<SaveMemoryInput>,
+) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.save_memory(input) {
+        Ok(card) => {
+            let _ = sync_vault(&g, &st.vault_dir);
+            Json(card).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn post_code(State(st): State<DaemonState>, Json(req): Json<CodeRequest>) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    let wing = match g.resolve_wing(req.wing_slug.as_deref(), req.cwd.as_deref()) {
+        Ok(w) => Some(w),
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    match run_code(&g, &req.script, wing.as_deref(), req.allow_write.unwrap_or(true)) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn post_capture(
+    State(st): State<DaemonState>,
+    Json(input): Json<CaptureTurnInput>,
+) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.capture_turn(&input) {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn post_compact_start(
+    State(st): State<DaemonState>,
+    Json(req): Json<CompactStartRequest>,
+) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    let wing = match g.resolve_wing(req.wing_slug.as_deref(), req.cwd.as_deref()) {
+        Ok(w) => w,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let mut drawer_ids = Vec::new();
+    if let Some(txt) = req.summary_text.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Ok(d) = g.append_drawer(
+            &wing,
+            Some("compaction"),
+            Some(&req.session_id),
+            "dsh",
+            "compaction_checkpoint",
+            txt,
+        ) {
+            drawer_ids.push(d.id);
+        }
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "wing_slug": wing,
+        "drawer_ids": drawer_ids,
+    }))
+    .into_response()
+}
+
+async fn post_compact_snapshot(
+    State(st): State<DaemonState>,
+    Json(req): Json<CompactSnapshotRequest>,
+) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    let wing = match g.resolve_wing(req.wing_slug.as_deref(), req.cwd.as_deref()) {
+        Ok(w) => w,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    match g.render_post_compact_snapshot(Some(&wing), None, &req.session_id) {
+        Ok(snapshot) => Json(serde_json::json!({
+            "ok": true,
+            "wing_slug": wing,
+            "snapshot_markdown": snapshot,
+            "est_tokens": estimate_tokens(&snapshot),
+        }))
+        .into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn post_evolve(
+    State(st): State<DaemonState>,
+    req_opt: Option<Json<EvolveRequest>>,
+) -> impl IntoResponse {
+    st.touch();
+    let req = req_opt.map(|j| j.0).unwrap_or_default();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.consolidate(req.wing_slug.as_deref(), Some(&st.vault_dir)) {
+        Ok(rep) => Json(rep).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}

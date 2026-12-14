@@ -1,0 +1,165 @@
+import type { MemoryXClient } from './daemon-client.js'
+import type { RecallController } from './recall-hook.js'
+import type { CordisContext, LoggerLike, MemoryXConfig, SessionLike } from './types.js'
+
+interface PendingTurn {
+  cwd?: string
+  userChunks: string[]
+  assistantChunks: string[]
+}
+
+function extractTextFromEventData(data: unknown): string {
+  if (!data || typeof data !== 'object') return ''
+  const d = data as Record<string, unknown>
+  if (typeof d.text === 'string') return d.text
+  if (typeof d.content === 'string') return d.content
+  if (Array.isArray(d.content)) {
+    return d.content
+      .map((item) =>
+        item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string'
+          ? (item as { text: string }).text
+          : '',
+      )
+      .filter(Boolean)
+      .join('\n')
+  }
+  if (d.message && typeof d.message === 'object') {
+    return extractTextFromEventData(d.message)
+  }
+  return ''
+}
+
+export function installLifecycleHook(
+  ctx: CordisContext,
+  client: MemoryXClient,
+  recallCtrl: RecallController,
+  config: MemoryXConfig,
+  logger: LoggerLike,
+): void {
+  const buffers = new Map<string, PendingTurn>()
+  const inflight = new Set<Promise<void>>()
+
+  const track = (p: Promise<void>) => {
+    inflight.add(p)
+    p.finally(() => inflight.delete(p))
+  }
+
+  const getBuf = (sessionId: string, cwd?: string): PendingTurn => {
+    let b = buffers.get(sessionId)
+    if (!b) {
+      b = { cwd, userChunks: [], assistantChunks: [] }
+      buffers.set(sessionId, b)
+    } else if (cwd && !b.cwd) {
+      b.cwd = cwd
+    }
+    return b
+  }
+
+  const flushTurn = (sessionId: string, distill: boolean) => {
+    const b = buffers.get(sessionId)
+    if (!b) return
+    const userText = b.userChunks.join('\n').trim()
+    const assistantText = b.assistantChunks.join('\n').trim()
+    b.userChunks = []
+    b.assistantChunks = []
+    if (!userText && !assistantText) return
+
+    track(
+      client
+        .capture({
+          session_id: sessionId,
+          cwd: b.cwd,
+          user_text: userText || undefined,
+          assistant_text: assistantText || undefined,
+          distill,
+        })
+        .catch((err) => {
+          logger.debug?.(`[dsh-memory-x] capture failed: ${String(err)}`)
+        }),
+    )
+  }
+
+  ctx.on(
+    'session/event',
+    (
+      session: SessionLike,
+      event: { type?: string; data?: { error?: unknown; role?: string; summary?: string } },
+    ) => {
+      const sid = String(session?.id ?? session?.header?.id ?? '')
+      if (!sid || !event?.type) return
+      const cwd = session?.header?.cwd
+      const t = event.type
+
+      if (t === 'compaction/start' || t === 'compaction/summary') {
+        flushTurn(sid, true)
+        const summaryText =
+          typeof event.data?.summary === 'string'
+            ? event.data.summary
+            : extractTextFromEventData(event.data)
+        track(
+          client
+            .compactStart({
+              session_id: sid,
+              cwd,
+              summary_text: summaryText || undefined,
+            })
+            .catch((err) => {
+              logger.debug?.(`[dsh-memory-x] compactStart failed: ${String(err)}`)
+            }),
+        )
+        return
+      }
+
+      if (t === 'compaction/end') {
+        const err = event.data?.error
+        if (
+          (config.reinjectAfterCompact ?? true) &&
+          (err === undefined || err === null || err === '')
+        ) {
+          track(recallCtrl.refreshForCompaction(sid, cwd))
+        }
+        return
+      }
+
+      const role =
+        event.data?.role ??
+        (t.includes('user') ? 'user' : t.includes('assistant') ? 'assistant' : undefined)
+      if (!role) return
+
+      const text = extractTextFromEventData(event.data).trim()
+      if (!text) return
+      const buf = getBuf(sid, cwd)
+      if (role === 'user') {
+        buf.userChunks.push(text)
+      } else if (role === 'assistant') {
+        buf.assistantChunks.push(text)
+      }
+    },
+  )
+
+  ctx.on('agent/turn-stopping', (payload: { agent?: { session?: SessionLike } }) => {
+    const session = payload?.agent?.session
+    const sid = String(session?.id ?? session?.header?.id ?? '')
+    if (!sid) return
+    flushTurn(sid, config.autoDistill ?? true)
+  })
+
+  ctx.on('session/disposed', (session: SessionLike) => {
+    const sid = String(session?.id ?? session?.header?.id ?? '')
+    if (!sid) return
+    flushTurn(sid, config.autoDistill ?? true)
+    buffers.delete(sid)
+  })
+
+  ctx.effect(() => async () => {
+    for (const sid of [...buffers.keys()]) {
+      flushTurn(sid, false)
+    }
+    if (inflight.size > 0) {
+      await Promise.race([
+        Promise.allSettled([...inflight]),
+        new Promise((r) => setTimeout(r, 1500)),
+      ])
+    }
+  })
+}

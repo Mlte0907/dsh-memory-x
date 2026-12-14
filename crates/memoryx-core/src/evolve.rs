@@ -1,0 +1,375 @@
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use crate::disclosure::truncate_chars;
+use crate::storage::{MemoryStore, DEFAULT_ROOM, GLOBAL_WING};
+use crate::tokenizer::{cosine_similarity, jaccard_tokens, tokenize};
+use crate::types::{
+    CaptureResult, CaptureTurnInput, ConsolidationReport, Hall, MemoryCard, MemoryStatus, Result,
+    SaveMemoryInput, TunnelRelation,
+};
+use crate::vault::sync_vault;
+
+impl MemoryStore {
+    /// Capture raw turn text into L3 immutable drawers and optionally distill high-signal L2 cards.
+    pub fn capture_turn(&self, input: &CaptureTurnInput) -> Result<CaptureResult> {
+        let wing_slug = self.resolve_wing(input.wing_slug.as_deref(), input.cwd.as_deref())?;
+        let room_slug = input.room_slug.as_deref().unwrap_or(DEFAULT_ROOM);
+        let source_host = input.source_host.as_deref().unwrap_or("dsh");
+
+        let mut drawer_ids = Vec::new();
+        let mut combined_for_distill = String::new();
+        let mut last_drawer_id: Option<String> = None;
+
+        if let Some(u) = input.user_text.as_deref().map(str::trim) {
+            if u.chars().count() >= 8 {
+                let d = self.append_drawer(
+                    &wing_slug,
+                    Some(room_slug),
+                    Some(&input.session_id),
+                    source_host,
+                    "user",
+                    u,
+                )?;
+                last_drawer_id = Some(d.id.clone());
+                drawer_ids.push(d.id);
+                combined_for_distill.push_str(u);
+                combined_for_distill.push('\n');
+            }
+        }
+
+        if let Some(a) = input.assistant_text.as_deref().map(str::trim) {
+            if a.chars().count() >= 12 {
+                let d = self.append_drawer(
+                    &wing_slug,
+                    Some(room_slug),
+                    Some(&input.session_id),
+                    source_host,
+                    "assistant",
+                    a,
+                )?;
+                last_drawer_id = Some(d.id.clone());
+                drawer_ids.push(d.id);
+                combined_for_distill.push_str(a);
+            }
+        }
+
+        let mut distilled_memory_ids = Vec::new();
+        if input.distill.unwrap_or(true) && !combined_for_distill.trim().is_empty() {
+            let candidates = extract_heuristic_candidates(&combined_for_distill);
+            for (hall, title, summary, keywords) in candidates {
+                let existing = self.list_memories(Some(&wing_slug), Some(hall), Some(MemoryStatus::Active), 40)?;
+                if let Some(dup) = existing
+                    .iter()
+                    .find(|m| jaccard_tokens(&format!("{} {}", m.title, m.summary), &format!("{title} {summary}")) >= 0.72)
+                {
+                    let _ = self.update_memory_strength_and_keywords(
+                        &dup.id,
+                        (dup.strength + 0.1).min(5.0),
+                        dup.recall_count,
+                        &dup.keywords,
+                    );
+                    continue;
+                }
+
+                let saved = self.save_memory(SaveMemoryInput {
+                    wing_slug: Some(wing_slug.clone()),
+                    cwd: None,
+                    room_slug: Some(room_slug.to_string()),
+                    hall,
+                    title,
+                    summary,
+                    body: None,
+                    keywords: Some(keywords),
+                    cause: None,
+                    outcome: None,
+                    prevention: None,
+                    drawer_id: last_drawer_id.clone(),
+                    source_host: Some(source_host.to_string()),
+                    session_id: Some(input.session_id.clone()),
+                    importance: Some(match hall {
+                        Hall::Pitfalls | Hall::GoldenCases => 0.85,
+                        Hall::Decisions | Hall::Profile => 0.80,
+                        _ => 0.65,
+                    }),
+                    confidence: Some(0.75),
+                    supersedes_id: None,
+                    external_embedding: None,
+                })?;
+                distilled_memory_ids.push(saved.id);
+            }
+        }
+
+        Ok(CaptureResult {
+            wing_slug,
+            drawer_ids,
+            distilled_memory_ids,
+        })
+    }
+
+    /// Background "sleep / dream" self-evolution:
+    /// 1. Merge near-duplicate cards within (wing, hall)
+    /// 2. Supersede conflicting older decisions/rules (bi-temporal)
+    /// 3. Promote recurring pitfalls / golden cases across >= 2 wings to global + create tunnels
+    /// 4. Rebuild L1 project briefs
+    /// 5. Optionally mirror to human-readable Markdown Vault
+    pub fn consolidate(
+        &self,
+        wing_slug: Option<&str>,
+        vault_dir: Option<&Path>,
+    ) -> Result<ConsolidationReport> {
+        let mut report = ConsolidationReport::default();
+
+        let wings: Vec<String> = match wing_slug {
+            Some(w) => vec![self.resolve_wing(Some(w), None)?],
+            None => self.list_wings()?.into_iter().map(|w| w.slug).collect(),
+        };
+
+        // 1. Merge near-duplicates and 2. Bi-temporal conflict superseding
+        for w in &wings {
+            for hall in [
+                Hall::Atlas,
+                Hall::Decisions,
+                Hall::Pitfalls,
+                Hall::GoldenCases,
+                Hall::Profile,
+            ] {
+                let cards = self.list_memories(Some(w), Some(hall), Some(MemoryStatus::Active), 200)?;
+                let mut archived_ids: HashSet<String> = HashSet::new();
+
+                for i in 0..cards.len() {
+                    if archived_ids.contains(&cards[i].id) {
+                        continue;
+                    }
+                    for j in (i + 1)..cards.len() {
+                        if archived_ids.contains(&cards[j].id) {
+                            continue;
+                        }
+                        let a = &cards[i];
+                        let b = &cards[j];
+                        let text_a = format!("{} {}", a.title, a.summary);
+                        let text_b = format!("{} {}", b.title, b.summary);
+                        let jac = jaccard_tokens(&text_a, &text_b);
+
+                        let cos = match (self.get_vector(&a.id)?, self.get_vector(&b.id)?) {
+                            (Some((va, _)), Some((vb, _))) if va.len() == vb.len() => {
+                                cosine_similarity(&va, &vb) as f64
+                            }
+                            _ => 0.0,
+                        };
+
+                        let sim = 0.55 * jac + 0.45 * cos;
+                        if sim >= 0.78 || jac >= 0.78 {
+                            // `cards` is ordered newest-first; keep whichever has higher score or newer
+                            let score_a = a.importance + (a.recall_count as f64) * 0.1;
+                            let score_b = b.importance + (b.recall_count as f64) * 0.1;
+                            let (keeper, victim) = if score_a >= score_b { (a, b) } else { (b, a) };
+
+                            let mut merged_kw: Vec<String> = keeper.keywords.clone();
+                            for kw in &victim.keywords {
+                                if !merged_kw.contains(kw) {
+                                    merged_kw.push(kw.clone());
+                                }
+                            }
+                            let _ = self.update_memory_strength_and_keywords(
+                                &keeper.id,
+                                (keeper.strength + 0.25).min(5.0),
+                                keeper.recall_count + victim.recall_count,
+                                &merged_kw,
+                            );
+                            let _ = self.archive_memory(&victim.id);
+                            archived_ids.insert(victim.id.clone());
+                            report.merged_duplicates += 1;
+                        } else if matches!(hall, Hall::Decisions | Hall::Profile)
+                            && a.room_slug == b.room_slug
+                            && jac >= 0.45
+                            && has_revision_cue(&format!("{} {}", a.title, a.summary))
+                        {
+                            // `a` is newer than `b` because list_memories sorts by updated_at DESC
+                            let _ = self.supersede_memory(&b.id, &a.id, Some("auto-superseded during consolidation"));
+                            archived_ids.insert(b.id.clone());
+                            report.superseded_conflicts += 1;
+                            report.created_tunnels += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Cross-wing promotion for recurring pitfalls & golden_cases (when running global consolidation or multi-wing)
+        let all_wings = self.list_wings()?;
+        if all_wings.len() >= 3 {
+            // at least 2 project wings + global
+            for hall in [Hall::Pitfalls, Hall::GoldenCases] {
+                let all_cards = self.list_memories(None, Some(hall), Some(MemoryStatus::Active), 300)?;
+                let project_cards: Vec<&MemoryCard> = all_cards
+                    .iter()
+                    .filter(|c| c.wing_slug != GLOBAL_WING)
+                    .collect();
+                let global_cards: Vec<&MemoryCard> = all_cards
+                    .iter()
+                    .filter(|c| c.wing_slug == GLOBAL_WING)
+                    .collect();
+
+                let relation = if hall == Hall::Pitfalls {
+                    TunnelRelation::SimilarPitfall
+                } else {
+                    TunnelRelation::ReusablePattern
+                };
+
+                let mut seen_pairs: HashSet<(String, String)> = HashSet::new();
+                for i in 0..project_cards.len() {
+                    for j in (i + 1)..project_cards.len() {
+                        let a = project_cards[i];
+                        let b = project_cards[j];
+                        if a.wing_slug == b.wing_slug {
+                            continue;
+                        }
+                        let pair_key = if a.id < b.id {
+                            (a.id.clone(), b.id.clone())
+                        } else {
+                            (b.id.clone(), a.id.clone())
+                        };
+                        if !seen_pairs.insert(pair_key) {
+                            continue;
+                        }
+                        let ta = format!("{} {}", a.title, a.summary);
+                        let tb = format!("{} {}", b.title, b.summary);
+                        let jac = jaccard_tokens(&ta, &tb);
+                        let cos = match (self.get_vector(&a.id)?, self.get_vector(&b.id)?) {
+                            (Some((va, _)), Some((vb, _))) if va.len() == vb.len() => {
+                                cosine_similarity(&va, &vb) as f64
+                            }
+                            _ => 0.0,
+                        };
+                        if jac >= 0.42 || cos >= 0.72 {
+                            let existing_tunnels = self.get_tunnels_for(&a.id)?;
+                            let already_linked = existing_tunnels.iter().any(|t| {
+                                (t.from_memory_id == a.id && t.to_memory_id == b.id)
+                                    || (t.from_memory_id == b.id && t.to_memory_id == a.id)
+                            });
+                            if !already_linked {
+                                self.add_tunnel(
+                                    &a.id,
+                                    &b.id,
+                                    relation,
+                                    Some(&format!("cross-wing match: {} <-> {}", a.wing_slug, b.wing_slug)),
+                                )?;
+                                report.created_tunnels += 1;
+                            }
+
+                            let already_global = global_cards.iter().any(|g| {
+                                jaccard_tokens(&format!("{} {}", g.title, g.summary), &ta) >= 0.55
+                            });
+                            if !already_global {
+                                let promoted = self.save_memory(SaveMemoryInput {
+                                    wing_slug: Some(GLOBAL_WING.to_string()),
+                                    cwd: None,
+                                    room_slug: Some(DEFAULT_ROOM.to_string()),
+                                    hall,
+                                    title: format!("[Cross-Project] {}", a.title),
+                                    summary: a.summary.clone(),
+                                    body: Some(format!(
+                                        "Promoted from `{}` ({}) and `{}` ({}).\n\n{}",
+                                        a.wing_slug, a.id, b.wing_slug, b.id, a.body
+                                    )),
+                                    keywords: Some(a.keywords.clone()),
+                                    cause: a.cause.clone(),
+                                    outcome: a.outcome.clone(),
+                                    prevention: a.prevention.clone(),
+                                    drawer_id: a.drawer_id.clone(),
+                                    source_host: Some("memoryx-evolve".to_string()),
+                                    session_id: None,
+                                    importance: Some(0.92),
+                                    confidence: Some(0.90),
+                                    supersedes_id: None,
+                                    external_embedding: None,
+                                })?;
+                                let _ = self.add_tunnel(&promoted.id, &a.id, relation, Some("promoted source"));
+                                let _ = self.add_tunnel(&promoted.id, &b.id, relation, Some("promoted source"));
+                                report.promoted_global += 1;
+                                report.created_tunnels += 2;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Refresh L1 briefs
+        for w in &wings {
+            let brief = self.build_l1_brief(w)?;
+            self.save_cached_brief(&brief)?;
+            report.refreshed_briefs += 1;
+        }
+
+        // 5. Sync Markdown Vault if path provided
+        if let Some(dir) = vault_dir {
+            report.vault_files_written = sync_vault(self, dir)?;
+        }
+
+        Ok(report)
+    }
+}
+
+fn has_revision_cue(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let cues = [
+        "改用", "改为", "替代", "取代", "弃用", "废弃", "不再", "重写", "迁移到",
+        "instead of", "replace", "replaced", "switch to", "switched to", "deprecated", "supersede",
+    ];
+    cues.iter().any(|c| lower.contains(c))
+}
+
+/// Lightweight zero-API heuristic extractor for high-signal engineering lessons/decisions/cases.
+fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<String>)> {
+    let mut results = Vec::new();
+    let mut seen_halls: HashMap<&'static str, usize> = HashMap::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim().trim_start_matches(['-', '*', '•', ' ']);
+        let char_len = line.chars().count();
+        if !(14..=420).contains(&char_len) {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+
+        let hall = if contains_any(&lower, &["踩坑", "根因", "避坑", "报错解决", "pitfall", "root cause", "workaround", "gotcha"]) {
+            Some(Hall::Pitfalls)
+        } else if contains_any(&lower, &["优秀案例", "最佳实践", "可复用", "golden case", "best practice", "reusable pattern"]) {
+            Some(Hall::GoldenCases)
+        } else if contains_any(&lower, &["架构决定", "最终决定", "选型", "定稿", "decided to", "architecture decision", "we chose"]) {
+            Some(Hall::Decisions)
+        } else if contains_any(&lower, &["记住：", "偏好：", "习惯：", "always prefer", "never modify"]) {
+            Some(Hall::Profile)
+        } else {
+            None
+        };
+
+        let Some(h) = hall else { continue };
+        let cnt = seen_halls.entry(h.as_str()).or_insert(0);
+        if *cnt >= 2 {
+            continue;
+        }
+        *cnt += 1;
+
+        let title = truncate_chars(line, 48);
+        let summary = truncate_chars(line, 240);
+        let mut kws: Vec<String> = Vec::new();
+        for tok in tokenize(line) {
+            if tok.chars().count() >= 2 && !kws.contains(&tok) {
+                kws.push(tok);
+                if kws.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        results.push((h, title, summary, kws));
+    }
+
+    results
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| haystack.contains(n))
+}

@@ -1,0 +1,51 @@
+{
+  "name": "dsh-memory-x",
+  "version": "0.1.0-beta.1",
+  "description": "MemoryX（dsh-memory-x）：专为 DeepSeek Harness 设计的自进化类人记忆大脑中枢，兼顾省 Token、抗压缩失忆与 Code-Mode-over-MCP 跨宿主大脑共享。",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Mlte0907/dsh-memory-x.git"
+  },
+  "homepage": "https://github.com/Mlte0907/dsh-memory-x#readme",
+  "type": "module",
+  "main": "dist/index.mjs",
+  "exports": {
+    ".": {
+      "default": "./dist/index.mjs"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src",
+    "dist",
+    "cordis.patch.yml",
+    "README.md",
+    "ARCHITECTURE.md"
+  ],
+  "engines": {
+    "node": "^22.19.0 || >=24.0.0",
+    "dsh": ">=0.2.3-alpha.3 <0.4.0-0"
+  },
+  "scripts": {
+    "build": "node ./node_modules/esbuild/bin/esbuild src/index.ts --bundle --format=esm --platform=node --target=node22 --packages=external --outfile=dist/index.mjs",
+    "typecheck": "node ./node_modules/typescript/bin/tsc --noEmit",
+    "build:rust": "cargo build --release",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "devDependencies": {
+    "@deepseek-ai/schemastery": "^3.19.0",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.8.0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": ">=4.0.0",
+    "@deepseek-ai/schemastery": ">=3.0.0"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT"
+}

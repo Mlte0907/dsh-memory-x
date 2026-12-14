@@ -1,0 +1,22 @@
+[package]
+name = "memoryx-core"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Core Palace + Self-Evolving Memory Brain engine for MemoryX"
+
+[dependencies]
+boa_engine = "0.21"
+boa_gc = "0.21"
+chrono = { version = "0.4", features = ["serde"] }
+jieba-rs = "0.7"
+rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tracing = "0.1"
+uuid = { version = "1.11", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

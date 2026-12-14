@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MemoryX Brain Console</title>
+  <style>
+    :root {
+      --bg: #0b1020; --panel: #131a2e; --border: #253052; --text: #e6ecff;
+      --muted: #8f9dc4; --accent: #5b8cff; --green: #3ddc97; --amber: #ffb84d; --red: #ff6b6b;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+    header { padding: 16px 24px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; background: #0e1529; }
+    header h1 { margin: 0; font-size: 18px; letter-spacing: 0.4px; }
+    .badge { font-size: 12px; padding: 3px 8px; border-radius: 999px; background: rgba(91,140,255,0.16); color: var(--accent); border: 1px solid rgba(91,140,255,0.3); }
+    main { max-width: 1240px; margin: 0 auto; padding: 20px; display: grid; gap: 16px; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+    .stat-val { font-size: 24px; font-weight: 700; margin-top: 4px; }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    select, input, textarea, button {
+      background: #0d1426; color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+      padding: 8px 10px; font-size: 13px; font-family: inherit;
+    }
+    textarea { width: 100%; font-family: ui-monospace, SFMono-Regular, monospace; }
+    button { background: var(--accent); color: #fff; border: none; cursor: pointer; font-weight: 600; }
+    button.secondary { background: #1e2947; color: var(--text); border: 1px solid var(--border); }
+    button:hover { opacity: 0.92; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    pre { background: #090e1b; border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow: auto; font-size: 12px; line-height: 1.5; white-space: pre-wrap; margin: 0; max-height: 360px; }
+    .mem-item { border-bottom: 1px solid var(--border); padding: 10px 0; }
+    .mem-item:last-child { border-bottom: none; }
+    .hall-tag { font-size: 11px; padding: 2px 7px; border-radius: 6px; font-weight: 600; }
+    .hall-pitfalls { background: rgba(255,107,107,0.18); color: var(--red); }
+    .hall-golden_cases { background: rgba(61,220,151,0.18); color: var(--green); }
+    .hall-decisions { background: rgba(91,140,255,0.18); color: var(--accent); }
+    .hall-atlas { background: rgba(255,184,77,0.18); color: var(--amber); }
+    .hall-profile { background: rgba(180,140,255,0.18); color: #c8a6ff; }
+    .muted { color: var(--muted); font-size: 12px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="row">
+      <h1>🧠 MemoryX Brain Console</h1>
+      <span class="badge">DSH + Multi-Host Palace Hub</span>
+    </div>
+    <div class="row">
+      <button class="secondary" onclick="refreshAll()">刷新</button>
+      <button onclick="runEvolve()">触发自进化 &amp; Vault 同步</button>
+    </div>
+  </header>
+  <main>
+    <section class="stats" id="stats"></section>
+
+    <section class="grid-2">
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+          <strong>L1 项目简报预览（省 Token 冷启动）</strong>
+          <select id="wingSelect" onchange="loadWingData()"></select>
+        </div>
+        <pre id="briefBox">加载中...</pre>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+          <strong>混合检索 &amp; Code Mode 沙箱</strong>
+          <div class="row">
+            <button class="secondary" onclick="runRecall()">混合检索</button>
+            <button onclick="runCodeMode()">运行 Code Mode</button>
+          </div>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="queryInput" style="flex:1;" placeholder="输入混合检索关键词（支持中文/英文/代码标识符）..." value="Cordis" />
+        </div>
+        <textarea id="codeInput" rows="5">const hits = mem.search("Cordis", { limit: 5 });
+return hits.map(h => ({ id: h.id, hall: h.hall, title: h.title, score: Number(h.score.toFixed(2)) }));</textarea>
+        <pre id="playgroundOut" style="margin-top:8px;">等待查询...</pre>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <strong>记忆宫殿卡片</strong>
+        <select id="hallSelect" onchange="loadMemories()">
+          <option value="">全部展厅 (All Halls)</option>
+          <option value="pitfalls">pitfalls (踩坑档案)</option>
+          <option value="golden_cases">golden_cases (优秀案例)</option>
+          <option value="decisions">decisions (核心决策)</option>
+          <option value="atlas">atlas (项目全景)</option>
+          <option value="profile">profile (偏好规范)</option>
+        </select>
+      </div>
+      <div id="memList" class="muted">加载中...</div>
+    </section>
+  </main>
+
+  <script>
+    async function api(url, opts) {
+      const r = await fetch(url, opts);
+      return await r.json();
+    }
+    async function refreshAll() {
+      const [stats, wings] = await Promise.all([api('/api/stats'), api('/api/wings')]);
+      document.getElementById('stats').innerHTML = [
+        ['活跃记忆卡片', stats.active_memories_count],
+        ['L3 原文抽屉', stats.drawers_count],
+        ['跨项目隧道', stats.tunnels_count],
+        ['累计召回强化', stats.total_recalls],
+        ['已替代旧决策', stats.superseded_memories_count],
+        ['估算节省 Tokens', stats.est_tokens_saved.toLocaleString()],
+      ].map(([k, v]) => `<div class="card"><div class="stat-label">${k}</div><div class="stat-val">${v}</div></div>`).join('');
+
+      const sel = document.getElementById('wingSelect');
+      const cur = sel.value;
+      sel.innerHTML = wings.map(w => `<option value="${w.slug}">${w.name} (${w.slug})</option>`).join('');
+      if (cur && wings.some(w => w.slug === cur)) sel.value = cur;
+      await loadWingData();
+    }
+    async function loadWingData() {
+      const wing = document.getElementById('wingSelect').value || 'global';
+      const brief = await api(`/api/brief?wing=${encodeURIComponent(wing)}`);
+      document.getElementById('briefBox').textContent = `${brief.combined}\n\n[Est. Tokens: ${brief.est_tokens}]`;
+      await loadMemories();
+    }
+    async function loadMemories() {
+      const wing = document.getElementById('wingSelect').value || '';
+      const hall = document.getElementById('hallSelect').value || '';
+      const q = new URLSearchParams({ limit: '50' });
+      if (wing) q.set('wing', wing);
+      if (hall) q.set('hall', hall);
+      const list = await api(`/api/memories?${q.toString()}`);
+      if (!list.length) {
+        document.getElementById('memList').innerHTML = '<div class="muted">当前作用域暂无记忆卡片。</div>';
+        return;
+      }
+      document.getElementById('memList').innerHTML = list.map(m => `
+        <div class="mem-item">
+          <div class="row">
+            <span class="hall-tag hall-${m.hall}">${m.hall}</span>
+            <strong>${escapeHtml(m.title)}</strong>
+            <span class="muted">[${m.id}] room=${m.room_slug} recalls=${m.recall_count} strength=${m.strength.toFixed(2)}</span>
+          </div>
+          <div style="margin-top:4px; font-size:13px;">${escapeHtml(m.summary)}</div>
+        </div>
+      `).join('');
+    }
+    async function runRecall() {
+      const wing = document.getElementById('wingSelect').value || undefined;
+      const query = document.getElementById('queryInput').value;
+      const res = await api('/api/recall', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query, wing_slug: wing, limit: 8 })
+      });
+      document.getElementById('playgroundOut').textContent = JSON.stringify(res, null, 2);
+    }
+    async function runCodeMode() {
+      const wing = document.getElementById('wingSelect').value || undefined;
+      const script = document.getElementById('codeInput').value;
+      const res = await api('/api/code', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ script, wing_slug: wing, allow_write: false })
+      });
+      document.getElementById('playgroundOut').textContent = JSON.stringify(res, null, 2);
+    }
+    async function runEvolve() {
+      const res = await api('/api/evolve', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      document.getElementById('playgroundOut').textContent = JSON.stringify(res, null, 2);
+      await refreshAll();
+    }
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    refreshAll();
+  </script>
+</body>
+</html>

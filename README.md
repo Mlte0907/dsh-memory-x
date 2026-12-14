@@ -1,0 +1,94 @@
+# MemoryX (`dsh-memory-x`)
+
+> **专为 DeepSeek Harness (DSH) 打造的自进化类人记忆大脑中枢** —— 兼顾极速省 Token、抗压缩失忆，并通过 **Code-Mode-over-MCP（仅 3 工具）** 让 Claude Code、Cursor、Antigravity 共享同一个本地大脑。
+
+---
+
+## 直接安装到 DeepSeek Harness (DSH)
+
+### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.1`）
+
+```bash
+# 桌面端 (desktop profile)
+dsh plugin --profile desktop add github:Mlte0907/dsh-memory-x
+
+# Web 端 (web profile)
+dsh plugin --profile web add github:Mlte0907/dsh-memory-x
+```
+
+安装并重启 DSH 后，插件首次加载会自动从 [GitHub Releases](https://github.com/Mlte0907/dsh-memory-x/releases) 下载对应平台的 `memoryx` Rust 单二进制至 `~/.memoryx/bin/` 并拉起本地大脑守护进程（零 Python、零 ChromaDB、无需外部 API Key）。
+
+> 若网络环境不方便自动下载，也可从 Release 页面手动下载 `memoryx-linux-x64`（或其他平台包）放到 `~/.memoryx/bin/` 并 `chmod +x`。
+
+### 方式二：本地源码直连开发
+
+```bash
+cargo build --release
+npm install --no-bin-links --legacy-peer-deps
+npm run build
+dsh plugin --profile desktop add link:/run/media/xiaoxin/Data/dsh/dsh-memory-x
+```
+
+---
+
+## 核心特性
+
+- **零 Python / 零外部 API Key 开箱即用**：单 Rust 二进制（内嵌 SQLite WAL + FTS5 + `jieba-rs` 中文分词 + 混合 RRF 检索 + Boa 纯 Rust JS 沙箱）。
+- **MemPalace 宫殿升级版结构**：`Wing(项目/global) → Room(模块/分支) → Hall(atlas/decisions/pitfalls/golden_cases/profile/episodes) → Drawer(不可变原文)` + 跨项目 `Tunnels`。
+- **L0 → L3 渐进式披露省 Token**：新会话或切换其他 AI 工具时自动挂载 ~400 tokens 的 L1 项目一页纸简报（含架构速览、高危踩坑、优秀案例、最近决策），告别重复 `glob/grep` 冷启动调研。
+- **专治 DSH 压缩失忆**：`agent/created` 首轮注入 + `compaction/start` 抢救 + `compaction/end` 自动重注入工作快照，同时保持 System Prompt 字节级稳定不破坏 KV-Cache。
+- **自进化闭环**：实时启发式提炼 + 空闲合并去重 + 双时态淘汰旧决策 + 跨项目踩坑自动晋升全局 + 自动镜像为人类可读的 Obsidian 风格 Markdown Vault。
+- **内置本地大脑控制台**：Daemon 启动后访问 `http://127.0.0.1:37890` 即可浏览宫殿、查看节省 Token 统计并在线测试检索与 Code Mode。
+
+---
+
+## 接入 Claude Code / Cursor / Antigravity（共享同一大脑）
+
+使用 `~/.memoryx/bin/memoryx-linux-x64`（或本地编译的 `./target/release/memoryx`）生成各宿主 MCP 配置：
+
+```bash
+memoryx setup claude-code
+memoryx setup cursor
+memoryx setup antigravity
+memoryx setup dsh
+```
+
+---
+
+## CLI 常用命令
+
+```bash
+# 查看当前项目 L1 简报（极省 Token 冷启动摘要）
+memoryx brief --cwd .
+
+# 写入一条踩坑或优秀案例
+memoryx save --hall pitfalls --title "避免运行时改写 Cordis configEditor" \
+  --summary "在 DSH 桌面端运行时通过 configEditor 修改网络配置会触发重启崩溃" \
+  --cause "Electron 渲染器订阅重载触发 React #185" \
+  --prevention "静态写入 patch 文件，不在运行时修改" \
+  --keywords cordis,configEditor,react185
+
+# 混合检索
+memoryx recall "Cordis 崩溃" --limit 5
+
+# Code Mode 沙箱多跳查询（零中间上下文污染）
+memoryx code 'return mem.search("Cordis", { limit: 10 }).filter(x => x.hall === "pitfalls")'
+
+# 触发一次自进化整理与 Markdown Vault 同步
+memoryx evolve
+
+# 查看记忆库与省 Token 统计
+memoryx stats
+```
+
+---
+
+## 数据目录
+
+默认存储于 `~/.memoryx`（可通过环境变量 `MEMORYX_HOME` 覆盖）：
+- `~/.memoryx/bin/`：自动下载或放置的 `memoryx` 二进制
+- `~/.memoryx/memoryx.sqlite3`：SQLite WAL 宫殿数据库
+- `~/.memoryx/vault/`：自动同步的 Markdown 知识库（可用 Obsidian 打开或 Git 同步）
+- `~/.memoryx/daemon.json`：运行中的守护进程端口与状态描述
+
+详细架构见 [ARCHITECTURE.md](file:///run/media/xiaoxin/Data/dsh/dsh-memory-x/ARCHITECTURE.md)。

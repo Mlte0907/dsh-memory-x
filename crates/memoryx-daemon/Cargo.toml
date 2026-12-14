@@ -1,0 +1,24 @@
+[package]
+name = "memoryx-daemon"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Unified MemoryX daemon, Code-Mode-over-MCP stdio server, dashboard, and CLI"
+
+[[bin]]
+name = "memoryx"
+path = "src/main.rs"
+
+[dependencies]
+axum = "0.7"
+clap = { version = "4.5", features = ["derive", "env"] }
+dirs = "5.0"
+memoryx-core = { path = "../memoryx-core" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.42", features = ["rt-multi-thread", "macros", "net", "io-std", "io-util", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"

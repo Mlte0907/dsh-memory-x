@@ -1,0 +1,272 @@
+use tempfile::tempdir;
+
+use memoryx_core::{
+    run_code, sync_vault, CaptureTurnInput, Hall, MemoryStatus, MemoryStore, RecallQuery,
+    SaveMemoryInput,
+};
+
+#[test]
+fn palace_crud_hybrid_recall_and_superseded_filtering() {
+    let store = MemoryStore::open_in_memory().unwrap();
+
+    let drawer = store
+        .append_drawer(
+            "dsh-remote-x",
+            Some("desktop"),
+            Some("sess-1"),
+            "dsh",
+            "assistant",
+            "Runtime configEditor mutation caused React #185 crash in Electron renderer.",
+        )
+        .unwrap();
+
+    // Duplicate content hashes to same drawer
+    let drawer_dup = store
+        .append_drawer(
+            "dsh-remote-x",
+            Some("desktop"),
+            Some("sess-1"),
+            "dsh",
+            "assistant",
+            "Runtime configEditor mutation caused React #185 crash in Electron renderer.",
+        )
+        .unwrap();
+    assert_eq!(drawer.id, drawer_dup.id);
+
+    let old_dec = store
+        .save_memory(SaveMemoryInput {
+            wing_slug: Some("dsh-remote-x".into()),
+            cwd: None,
+            room_slug: Some("desktop".into()),
+            hall: Hall::Decisions,
+            title: "Use runtime configEditor for LAN port".into(),
+            summary: "Mutate configEditor at runtime to expose port 38780".into(),
+            body: None,
+            keywords: Some(vec!["configEditor".into(), "port".into()]),
+            cause: None,
+            outcome: None,
+            prevention: None,
+            drawer_id: Some(drawer.id.clone()),
+            source_host: Some("dsh".into()),
+            session_id: Some("sess-1".into()),
+            importance: Some(0.8),
+            confidence: Some(0.8),
+            supersedes_id: None,
+            external_embedding: None,
+        })
+        .unwrap();
+
+    let new_dec = store
+        .save_memory(SaveMemoryInput {
+            wing_slug: Some("dsh-remote-x".into()),
+            cwd: None,
+            room_slug: Some("desktop".into()),
+            hall: Hall::Decisions,
+            title: "改用静态 patch 写入 LAN port 暴露配置".into(),
+            summary: "放弃运行时 configEditor，改为静态写入 patch 文件暴露 38780 端口，彻底避免 React #185".into(),
+            body: None,
+            keywords: Some(vec!["configEditor".into(), "patch".into(), "React".into()]),
+            cause: Some("运行时修改 configEditor 会触发桌面端渲染器重载崩溃".into()),
+            outcome: Some("桌面端零崩溃".into()),
+            prevention: Some("禁止运行时调用 configEditor".into()),
+            drawer_id: Some(drawer.id.clone()),
+            source_host: Some("dsh".into()),
+            session_id: Some("sess-1".into()),
+            importance: Some(0.95),
+            confidence: Some(0.95),
+            supersedes_id: Some(old_dec.id.clone()),
+            external_embedding: None,
+        })
+        .unwrap();
+
+    let old_loaded = store.get_memory(&old_dec.id).unwrap().unwrap();
+    assert_eq!(old_loaded.status, MemoryStatus::Superseded);
+    assert_eq!(old_loaded.superseded_by.as_deref(), Some(new_dec.id.as_str()));
+
+    let hits = store
+        .recall(&RecallQuery {
+            query: "configEditor 崩溃 端口".into(),
+            wing_slug: Some("dsh-remote-x".into()),
+            limit: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].memory.id, new_dec.id);
+
+    // L1 brief & post-compaction recovery snapshot
+    let (wakeup, brief) = store.render_wakeup_context(Some("dsh-remote-x"), None).unwrap();
+    assert!(wakeup.contains("L1 Project Brief"));
+    assert!(wakeup.contains(&new_dec.title));
+    assert!(brief.est_tokens > 10);
+
+    let snap = store
+        .render_post_compact_snapshot(Some("dsh-remote-x"), None, "sess-1")
+        .unwrap();
+    assert!(snap.contains("Session Working Memory"));
+    assert!(snap.contains(&drawer.id));
+}
+
+#[test]
+fn self_evolution_merges_promotes_and_syncs_vault() {
+    let store = MemoryStore::open_in_memory().unwrap();
+
+    // Two near-duplicate pitfalls in project-a
+    store
+        .save_memory(SaveMemoryInput {
+            wing_slug: Some("project-a".into()),
+            cwd: None,
+            room_slug: Some("sqlite".into()),
+            hall: Hall::Pitfalls,
+            title: "SQLite multi-client write lock drops writes".into(),
+            summary: "Multiple MCP clients opening SQLite directly cause busy lock dropped writes; use single daemon writer".into(),
+            body: None,
+            keywords: Some(vec!["sqlite".into(), "lock".into()]),
+            cause: None,
+            outcome: None,
+            prevention: Some("Use single-writer daemon with WAL".into()),
+            drawer_id: None,
+            source_host: Some("dsh".into()),
+            session_id: None,
+            importance: Some(0.9),
+            confidence: Some(0.9),
+            supersedes_id: None,
+            external_embedding: None,
+        })
+        .unwrap();
+
+    store
+        .save_memory(SaveMemoryInput {
+            wing_slug: Some("project-a".into()),
+            cwd: None,
+            room_slug: Some("sqlite".into()),
+            hall: Hall::Pitfalls,
+            title: "SQLite multi-client write lock drops writes".into(),
+            summary: "Multiple MCP clients opening SQLite directly cause busy lock dropped writes; use single daemon writer".into(),
+            body: None,
+            keywords: Some(vec!["wal".into()]),
+            cause: None,
+            outcome: None,
+            prevention: None,
+            drawer_id: None,
+            source_host: Some("claude-code".into()),
+            session_id: None,
+            importance: Some(0.7),
+            confidence: Some(0.8),
+            supersedes_id: None,
+            external_embedding: None,
+        })
+        .unwrap();
+
+    // Matching pitfall in project-b -> should promote to global & link tunnel
+    store
+        .save_memory(SaveMemoryInput {
+            wing_slug: Some("project-b".into()),
+            cwd: None,
+            room_slug: Some("storage".into()),
+            hall: Hall::Pitfalls,
+            title: "SQLite multi-client write lock drops writes".into(),
+            summary: "Multiple MCP clients opening SQLite directly cause busy lock dropped writes; route writes through daemon".into(),
+            body: None,
+            keywords: Some(vec!["sqlite".into(), "daemon".into()]),
+            cause: None,
+            outcome: None,
+            prevention: Some("Single writer daemon + WAL".into()),
+            drawer_id: None,
+            source_host: Some("cursor".into()),
+            session_id: None,
+            importance: Some(0.85),
+            confidence: Some(0.85),
+            supersedes_id: None,
+            external_embedding: None,
+        })
+        .unwrap();
+
+    let dir = tempdir().unwrap();
+    let vault_dir = dir.path().join("vault");
+    let report = store.consolidate(None, Some(&vault_dir)).unwrap();
+    assert!(report.merged_duplicates >= 1);
+    assert!(report.promoted_global >= 1);
+    assert!(report.created_tunnels >= 2);
+    assert!(vault_dir.join("INDEX.md").exists());
+    assert!(vault_dir.join("global").join("pitfalls.md").exists());
+
+    // Heuristic capture_turn test
+    let cap = store
+        .capture_turn(&CaptureTurnInput {
+            wing_slug: Some("project-a".into()),
+            cwd: None,
+            room_slug: Some("hooks".into()),
+            session_id: "s-cap".into(),
+            source_host: Some("dsh".into()),
+            user_text: Some("记住：默认不要往 ~/.dsh/profiles 里乱写测试数据".into()),
+            assistant_text: Some("踩坑：DSH section text 里直接放双花括号会导致模板解析报错，必须放到 variable 里。".into()),
+            distill: Some(true),
+        })
+        .unwrap();
+    assert_eq!(cap.drawer_ids.len(), 2);
+    assert!(!cap.distilled_memory_ids.is_empty());
+
+    let files = sync_vault(&store, &vault_dir).unwrap();
+    assert!(files >= 3);
+}
+
+#[test]
+fn code_mode_sandbox_executes_queries_and_blocks_infinite_loops() {
+    let store = MemoryStore::open_in_memory().unwrap();
+    let d = store
+        .append_drawer("demo", Some("api"), None, "dsh", "assistant", "Exact raw stack trace line 42")
+        .unwrap();
+    store
+        .save_memory(SaveMemoryInput {
+            wing_slug: Some("demo".into()),
+            cwd: None,
+            room_slug: Some("api".into()),
+            hall: Hall::GoldenCases,
+            title: "Code-Mode-over-MCP 3 tools pattern".into(),
+            summary: "Expose recall, write, code instead of 40 flat tools to save 95% schema tokens".into(),
+            body: None,
+            keywords: Some(vec!["mcp".into(), "code-mode".into()]),
+            cause: None,
+            outcome: None,
+            prevention: None,
+            drawer_id: Some(d.id.clone()),
+            source_host: Some("dsh".into()),
+            session_id: None,
+            importance: Some(0.95),
+            confidence: Some(0.95),
+            supersedes_id: None,
+            external_embedding: None,
+        })
+        .unwrap();
+
+    let res = run_code(
+        &store,
+        r#"
+        const hits = mem.search("Code-Mode", { wing: "demo", limit: 5 });
+        return hits.map(h => ({
+          title: h.title,
+          raw: h.drawer_id ? mem.drawer(h.drawer_id, 20).content : null
+        }));
+        "#,
+        Some("demo"),
+        false,
+    )
+    .unwrap();
+    assert!(res.ok, "unexpected sandbox failure: {:?}", res.value);
+    assert_eq!(res.value[0]["raw"], "Exact raw stack trac");
+
+    // Write blocked in read-only mode
+    let ro = run_code(
+        &store,
+        r#"return mem.save({ hall: "atlas", title: "x", summary: "y" });"#,
+        Some("demo"),
+        false,
+    )
+    .unwrap();
+    assert!(!ro.ok);
+
+    // Infinite loop must fail cleanly under loop limit
+    let inf = run_code(&store, "while (true) {}", Some("demo"), false).unwrap();
+    assert!(!inf.ok);
+}
