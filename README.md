@@ -6,7 +6,7 @@
 
 ## 直接安装到 DeepSeek Harness (DSH)
 
-### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.1`）
+### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.3`）
 
 ```bash
 # 桌面端 (desktop profile)
@@ -38,7 +38,7 @@ dsh plugin --profile desktop add link:/run/media/xiaoxin/Data/dsh/dsh-memory-x
 - **L0 → L3 渐进式披露省 Token**：新会话或切换其他 AI 工具时自动挂载 ~400 tokens 的 L1 项目一页纸简报（含架构速览、高危踩坑、优秀案例、最近决策），告别重复 `glob/grep` 冷启动调研。
 - **专治 DSH 压缩失忆**：`agent/created` 首轮注入 + `compaction/start` 抢救 + `compaction/end` 自动重注入工作快照，同时保持 System Prompt 字节级稳定不破坏 KV-Cache。
 - **自进化闭环**：实时启发式提炼 + 空闲合并去重 + 双时态淘汰旧决策 + 跨项目踩坑自动晋升全局 + 自动镜像为人类可读的 Obsidian 风格 Markdown Vault。
-- **内置本地大脑控制台**：Daemon 启动后访问 `http://127.0.0.1:37890` 即可浏览宫殿、查看节省 Token 统计并在线测试检索与 Code Mode。
+- **原生内嵌 DSH 控制台（零额外端口）**：直接嵌入 DSH **左侧边栏（MemoryX）** 与 **会话顶部标签栏（记忆中枢）**，走 DSH 同源连接代理，桌面端、Web 端与手机远程访问开箱即用。
 
 ---
 

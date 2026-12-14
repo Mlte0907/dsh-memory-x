@@ -23,6 +23,10 @@ function platformAssetName() {
   const ext = process.platform === "win32" ? ".exe" : "";
   return `memoryx-${process.platform}-${process.arch}${ext}`;
 }
+function versionedAssetName(version = readPackageVersion()) {
+  const ext = process.platform === "win32" ? ".exe" : "";
+  return `memoryx-v${version}-${process.platform}-${process.arch}${ext}`;
+}
 function resolveMemoryxHome(config) {
   const override = config.memoryxHome?.trim() || process.env.MEMORYX_HOME?.trim();
   if (override) return override;
@@ -41,12 +45,14 @@ function findExistingMemoryxBinary(config) {
   const repoRoot = path.resolve(here, "..");
   const ext = process.platform === "win32" ? ".exe" : "";
   const asset = platformAssetName();
+  const versionedAsset = versionedAssetName();
   const memHome = resolveMemoryxHome(config);
   const candidates = [
     path.join(repoRoot, "target", "release", `memoryx${ext}`),
     path.join(repoRoot, "target", "debug", `memoryx${ext}`),
     path.join(repoRoot, "bin", `memoryx${ext}`),
     path.join(repoRoot, "bin", asset),
+    path.join(memHome, "bin", versionedAsset),
     path.join(memHome, "bin", asset),
     path.join(memHome, "bin", `memoryx${ext}`)
   ];
@@ -152,8 +158,9 @@ var MemoryXClient = class {
   async downloadReleaseBinary() {
     const asset = platformAssetName();
     const version = readPackageVersion();
+    const versioned = versionedAssetName(version);
     const binDir = path.join(this.memoryxHome, "bin");
-    const targetPath = path.join(binDir, asset);
+    const targetPath = path.join(binDir, versioned);
     const tmpPath = `${targetPath}.tmp-${process.pid}`;
     const urls = [
       `https://github.com/${this.releaseRepo}/releases/download/v${version}/${asset}`,
@@ -252,6 +259,28 @@ var MemoryXClient = class {
     }
     return await res.json();
   }
+  async getStats() {
+    return this.request("/api/stats", { method: "GET" });
+  }
+  async getWings() {
+    return this.request("/api/wings", { method: "GET" });
+  }
+  async getMemories(params = {}) {
+    const q = new URLSearchParams();
+    if (params.wing) q.set("wing", params.wing);
+    if (params.hall) q.set("hall", params.hall);
+    if (params.status) q.set("status", params.status);
+    if (params.limit !== void 0) q.set("limit", String(params.limit));
+    return this.request(`/api/memories?${q.toString()}`, {
+      method: "GET"
+    });
+  }
+  async evolve(wingSlug) {
+    return this.request("/api/evolve", {
+      method: "POST",
+      body: JSON.stringify(wingSlug ? { wing_slug: wingSlug } : {})
+    }, 1e4);
+  }
   async getBrief(cwd, wing, timeoutMs = 750) {
     try {
       const params = new URLSearchParams();
@@ -305,7 +334,7 @@ var MemoryXClient = class {
   async dispose() {
     const child = this.spawnedChild;
     this.spawnedChild = void 0;
-    if (!child || child.killed) return;
+    if (!child || child.killed || child.exitCode !== null) return;
     child.kill("SIGTERM");
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
@@ -315,6 +344,7 @@ var MemoryXClient = class {
         }
         resolve();
       }, 1500);
+      timer.unref?.();
       child.once("exit", () => {
         clearTimeout(timer);
         resolve();
@@ -322,6 +352,170 @@ var MemoryXClient = class {
     });
   }
 };
+
+// src/api-routes.ts
+var API_BASE = "/api/memoryx";
+function jsonResponse(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store"
+    }
+  });
+}
+async function parseJsonBody(request) {
+  const raw = await request.text();
+  if (!raw.trim()) return {};
+  const parsed = JSON.parse(raw);
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("Request body must be a JSON object");
+  }
+  return parsed;
+}
+function registerMemoryXApi(ctx, client, logger) {
+  const attach = (targetCtx) => {
+    const connection = targetCtx.get?.("connection");
+    const fetchSvc = connection?.fetch;
+    if (!fetchSvc || typeof fetchSvc.register !== "function") return;
+    const disposers = [];
+    const addRoute = (subPath, methods, handler) => {
+      const dispose = fetchSvc.register({
+        path: `${API_BASE}${subPath}`,
+        methods,
+        requestBody: "buffered",
+        fetch: async (request) => {
+          try {
+            const url = new URL(request.url, "http://localhost");
+            return await handler(request, url);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            return jsonResponse({ ok: false, error: message }, 500);
+          }
+        }
+      });
+      if (typeof dispose === "function") {
+        disposers.push(dispose);
+      }
+    };
+    addRoute("/status", ["GET"], async () => {
+      const healthy = await client.ensureReady(2e3);
+      if (!healthy) {
+        return jsonResponse({
+          ok: false,
+          version: readPackageVersion(),
+          daemonUrl: client.getUrl(),
+          error: "MemoryX daemon is not running yet",
+          stats: null,
+          wings: []
+        });
+      }
+      const [stats, wings] = await Promise.all([client.getStats(), client.getWings()]);
+      return jsonResponse({
+        ok: true,
+        version: readPackageVersion(),
+        daemonUrl: client.getUrl(),
+        stats,
+        wings
+      });
+    });
+    addRoute("/brief", ["GET"], async (_req, url) => {
+      const wing = url.searchParams.get("wing") || void 0;
+      const cwd = url.searchParams.get("cwd") || void 0;
+      const brief = await client.getBrief(cwd, wing, 2500);
+      if (!brief) {
+        return jsonResponse({ ok: false, error: "Failed to load MemoryX brief" }, 502);
+      }
+      return jsonResponse({ ok: true, ...brief });
+    });
+    addRoute("/memories", ["GET"], async (_req, url) => {
+      const wing = url.searchParams.get("wing") || void 0;
+      const hall = url.searchParams.get("hall") || void 0;
+      const status = url.searchParams.get("status") || void 0;
+      const limitRaw = url.searchParams.get("limit");
+      const limit = limitRaw ? Number(limitRaw) : 80;
+      const items = await client.getMemories({
+        wing,
+        hall,
+        status,
+        limit: Number.isFinite(limit) ? limit : 80
+      });
+      return jsonResponse({ ok: true, items });
+    });
+    addRoute("/recall", ["POST"], async (request) => {
+      const body = await parseJsonBody(request);
+      const query = String(body.query ?? "").trim();
+      if (!query) return jsonResponse({ ok: false, error: "query is required" }, 400);
+      const res = await client.recall({
+        query,
+        wing_slug: typeof body.wing_slug === "string" ? body.wing_slug : void 0,
+        cwd: typeof body.cwd === "string" ? body.cwd : void 0,
+        hall: typeof body.hall === "string" ? body.hall : void 0,
+        limit: typeof body.limit === "number" ? body.limit : 10,
+        include_superseded: body.include_superseded === true
+      });
+      return jsonResponse(res);
+    });
+    addRoute("/save", ["POST"], async (request) => {
+      const body = await parseJsonBody(request);
+      const hall = String(body.hall ?? "").trim();
+      const title = String(body.title ?? "").trim();
+      const summary = String(body.summary ?? "").trim();
+      if (!hall || !title || !summary) {
+        return jsonResponse({ ok: false, error: "hall, title, and summary are required" }, 400);
+      }
+      const keywords = Array.isArray(body.keywords) ? body.keywords.map(String).filter(Boolean) : typeof body.keywords === "string" ? body.keywords.split(",").map((s) => s.trim()).filter(Boolean) : void 0;
+      const card = await client.save({
+        wing_slug: typeof body.wing_slug === "string" ? body.wing_slug : void 0,
+        cwd: typeof body.cwd === "string" ? body.cwd : void 0,
+        room_slug: typeof body.room_slug === "string" ? body.room_slug : void 0,
+        hall,
+        title,
+        summary,
+        body: typeof body.body === "string" ? body.body : void 0,
+        keywords,
+        cause: typeof body.cause === "string" ? body.cause : void 0,
+        outcome: typeof body.outcome === "string" ? body.outcome : void 0,
+        prevention: typeof body.prevention === "string" ? body.prevention : void 0,
+        supersedes_id: typeof body.supersedes_id === "string" ? body.supersedes_id : void 0,
+        source_host: "dsh-ui"
+      });
+      return jsonResponse({ ok: true, card });
+    });
+    addRoute("/code", ["POST"], async (request) => {
+      const body = await parseJsonBody(request);
+      const script = String(body.script ?? "").trim();
+      if (!script) return jsonResponse({ ok: false, error: "script is required" }, 400);
+      const res = await client.runCode({
+        script,
+        wing_slug: typeof body.wing_slug === "string" ? body.wing_slug : void 0,
+        cwd: typeof body.cwd === "string" ? body.cwd : void 0,
+        allow_write: body.allow_write === true
+      });
+      return jsonResponse(res);
+    });
+    addRoute("/evolve", ["POST"], async (request) => {
+      const body = await parseJsonBody(request);
+      const wingSlug = typeof body.wing_slug === "string" ? body.wing_slug : void 0;
+      const report = await client.evolve(wingSlug);
+      return jsonResponse({ ok: true, report });
+    });
+    targetCtx.effect(() => () => {
+      for (const d of disposers) {
+        try {
+          d();
+        } catch {
+        }
+      }
+    }, "dsh-memory-x: dispose api routes");
+    logger.info(`[dsh-memory-x] mounted embedded UI proxy routes under ${API_BASE}/*`);
+  };
+  if (typeof ctx.inject === "function") {
+    ctx.inject(["connection"], attach);
+  } else {
+    attach(ctx);
+  }
+}
 
 // src/lifecycle-hook.ts
 function extractTextFromEventData(data) {
@@ -811,6 +1005,7 @@ function apply(ctx, rawConfig = {}) {
   void client.ensureReady(2500);
   const recallCtrl = installRecallHook(ctx, client, config, logger);
   installLifecycleHook(ctx, client, recallCtrl, config, logger);
+  registerMemoryXApi(ctx, client, logger);
   const toolDisposers = [];
   const toolsSvc = ctx.get?.("tools") ?? ctx.tools;
   if (toolsSvc) {
@@ -842,6 +1037,7 @@ function apply(ctx, rawConfig = {}) {
   }, "dsh-memory-x: dispose tools and daemon");
 }
 export {
+  API_BASE,
   Config,
   MemoryXClient,
   SECTION_NAME,
@@ -853,5 +1049,7 @@ export {
   inject,
   name,
   platformAssetName,
-  resolveMemoryxBinary
+  registerMemoryXApi,
+  resolveMemoryxBinary,
+  versionedAssetName
 };

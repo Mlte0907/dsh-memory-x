@@ -68,6 +68,11 @@ export function platformAssetName(): string {
   return `memoryx-${process.platform}-${process.arch}${ext}`
 }
 
+export function versionedAssetName(version = readPackageVersion()): string {
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  return `memoryx-v${version}-${process.platform}-${process.arch}${ext}`
+}
+
 export function resolveMemoryxHome(config: MemoryXConfig): string {
   const override = config.memoryxHome?.trim() || process.env.MEMORYX_HOME?.trim()
   if (override) return override
@@ -88,6 +93,7 @@ export function findExistingMemoryxBinary(config: MemoryXConfig): string | null 
   const repoRoot = path.resolve(here, '..')
   const ext = process.platform === 'win32' ? '.exe' : ''
   const asset = platformAssetName()
+  const versionedAsset = versionedAssetName()
   const memHome = resolveMemoryxHome(config)
 
   const candidates = [
@@ -95,6 +101,7 @@ export function findExistingMemoryxBinary(config: MemoryXConfig): string | null 
     path.join(repoRoot, 'target', 'debug', `memoryx${ext}`),
     path.join(repoRoot, 'bin', `memoryx${ext}`),
     path.join(repoRoot, 'bin', asset),
+    path.join(memHome, 'bin', versionedAsset),
     path.join(memHome, 'bin', asset),
     path.join(memHome, 'bin', `memoryx${ext}`),
   ]
@@ -216,8 +223,9 @@ export class MemoryXClient {
   private async downloadReleaseBinary(): Promise<string | null> {
     const asset = platformAssetName()
     const version = readPackageVersion()
+    const versioned = versionedAssetName(version)
     const binDir = path.join(this.memoryxHome, 'bin')
-    const targetPath = path.join(binDir, asset)
+    const targetPath = path.join(binDir, versioned)
     const tmpPath = `${targetPath}.tmp-${process.pid}`
 
     const urls = [
@@ -329,6 +337,37 @@ export class MemoryXClient {
     return (await res.json()) as T
   }
 
+  async getStats(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/stats', { method: 'GET' })
+  }
+
+  async getWings(): Promise<Array<Record<string, unknown>>> {
+    return this.request<Array<Record<string, unknown>>>('/api/wings', { method: 'GET' })
+  }
+
+  async getMemories(params: {
+    wing?: string
+    hall?: string
+    status?: string
+    limit?: number
+  } = {}): Promise<Array<Record<string, unknown>>> {
+    const q = new URLSearchParams()
+    if (params.wing) q.set('wing', params.wing)
+    if (params.hall) q.set('hall', params.hall)
+    if (params.status) q.set('status', params.status)
+    if (params.limit !== undefined) q.set('limit', String(params.limit))
+    return this.request<Array<Record<string, unknown>>>(`/api/memories?${q.toString()}`, {
+      method: 'GET',
+    })
+  }
+
+  async evolve(wingSlug?: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/evolve', {
+      method: 'POST',
+      body: JSON.stringify(wingSlug ? { wing_slug: wingSlug } : {}),
+    }, 10_000)
+  }
+
   async getBrief(cwd?: string, wing?: string, timeoutMs = 750): Promise<BriefResponse | null> {
     try {
       const params = new URLSearchParams()
@@ -433,7 +472,7 @@ export class MemoryXClient {
   async dispose(): Promise<void> {
     const child = this.spawnedChild
     this.spawnedChild = undefined
-    if (!child || child.killed) return
+    if (!child || child.killed || child.exitCode !== null) return
     child.kill('SIGTERM')
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
@@ -444,6 +483,7 @@ export class MemoryXClient {
         }
         resolve()
       }, 1500)
+      timer.unref?.()
       child.once('exit', () => {
         clearTimeout(timer)
         resolve()

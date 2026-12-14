@@ -74,6 +74,7 @@ export interface CordisContext {
   tools?: ToolsService
   systemPrompt?: SystemPromptService
   get?<T = unknown>(name: string): T | undefined
+  inject?(deps: string[], fn: (fiberCtx: CordisContext) => void): unknown
   on(event: string, listener: (...args: any[]) => unknown): () => void
   effect(fn: () => (() => void | Promise<void>) | void, label?: string): () => void
 }

@@ -33,9 +33,22 @@ function createMockCordisHost(declaredInject = []) {
   const listeners = new Map()
   const effects = []
   const registeredTools = new Map()
+  const registeredRoutes = []
   const variables = new Map()
   const sections = []
   const allowedInject = new Set(declaredInject)
+
+  const connectionService = {
+    fetch: {
+      register(route) {
+        registeredRoutes.push(route)
+        return () => {
+          const i = registeredRoutes.indexOf(route)
+          if (i !== -1) registeredRoutes.splice(i, 1)
+        }
+      },
+    },
+  }
 
   const toolsService = {
     register(def) {
@@ -68,7 +81,13 @@ function createMockCordisHost(declaredInject = []) {
       get(prop) {
         if (prop === 'tools') return toolsService
         if (prop === 'systemPrompt') return systemPromptService
+        if (prop === 'connection') return connectionService
         return undefined
+      },
+      inject(deps, fn) {
+        if (deps.includes('connection')) {
+          fn(ctx)
+        }
       },
       on(event, fn) {
         if (!listeners.has(event)) listeners.set(event, [])
@@ -123,6 +142,7 @@ function createMockCordisHost(declaredInject = []) {
     rootCtx,
     makeAgentCtx: makeCtx,
     registeredTools,
+    registeredRoutes,
     variables,
     sections,
     emit,
@@ -250,11 +270,62 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
       { type: 'compaction/end', data: {} },
     )
 
-    // Wait for snapshot refresh and verify next prompt assembly recovers working memory
-    await new Promise((r) => setTimeout(r, 250))
-    const assemblyAfterCompact = { variables: {}, sections: [] }
-    await host.emit('system-prompt/assemble', assemblyAfterCompact, {})
+    // Wait for async snapshot refresh and verify next prompt assembly recovers working memory
+    let assemblyAfterCompact = { variables: {}, sections: [] }
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 50))
+      assemblyAfterCompact = { variables: {}, sections: [] }
+      await host.emit('system-prompt/assemble', assemblyAfterCompact, {})
+      if (String(assemblyAfterCompact.variables[VARIABLE_NAME] ?? '').includes('Session Working Memory')) {
+        break
+      }
+    }
     assert.ok(assemblyAfterCompact.variables[VARIABLE_NAME].includes('Session Working Memory'))
+
+    // Verify embedded UI host proxy routes (/api/memoryx/*) work end-to-end
+    const callRoute = async (method, urlPath, body) => {
+      const route = host.registeredRoutes.find(
+        (r) => r.path === urlPath.split('?')[0] && r.methods.includes(method),
+      )
+      assert.ok(route, `missing route ${method} ${urlPath}`)
+      const res = await route.fetch(
+        new Request(`http://localhost${urlPath}`, {
+          method,
+          body: body ? JSON.stringify(body) : undefined,
+        }),
+      )
+      return await res.json()
+    }
+
+    const statusJson = await callRoute('GET', '/api/memoryx/status')
+    assert.equal(statusJson.ok, true)
+    assert.ok(statusJson.stats.active_memories_count >= 1)
+
+    const saveApiJson = await callRoute('POST', '/api/memoryx/save', {
+      cwd: workspaceDir,
+      hall: 'golden_cases',
+      title: 'Embedded DSH panel proxy',
+      summary: 'Use connection.fetch.register instead of exposing extra ports',
+      keywords: 'dsh,sidebar,tab',
+    })
+    assert.equal(saveApiJson.ok, true)
+
+    const memListJson = await callRoute('GET', `/api/memoryx/memories?wing=${encodeURIComponent(statusJson.wings[1].slug)}`)
+    assert.equal(memListJson.ok, true)
+    assert.ok(memListJson.items.some((m) => m.title === 'Embedded DSH panel proxy'))
+
+    const codeApiJson = await callRoute('POST', '/api/memoryx/code', {
+      cwd: workspaceDir,
+      script: 'return mem.search("Embedded DSH", { limit: 3 }).map(h => h.title);',
+    })
+    assert.equal(codeApiJson.ok, true)
+    assert.ok(
+      Array.isArray(codeApiJson.value) &&
+        codeApiJson.value.includes('Embedded DSH panel proxy'),
+    )
+
+    const evolveApiJson = await callRoute('POST', '/api/memoryx/evolve', {})
+    assert.equal(evolveApiJson.ok, true)
 
     // Verify Markdown Vault mirror exists
     assert.ok(existsSync(path.join(tmpHome, 'vault', 'INDEX.md')))
@@ -311,5 +382,66 @@ test('findExistingMemoryxBinary resolves cached asset inside memoryxHome/bin', (
     assert.ok(existsSync(resolved))
   } finally {
     rmSync(fakeHome, { recursive: true, force: true })
+  }
+})
+
+test('dist/client.js loads in DSH __ModuleLoader__ and registers sidebar + conversation.view slots', () => {
+  const clientCode = readFileSync(new URL('../dist/client.js', import.meta.url), 'utf8')
+  let loadedModule = null
+  const origWindow = globalThis.window
+  globalThis.window = {
+    __ModuleLoader__: {
+      load(entry) {
+        loadedModule = entry.factory((id) => {
+          if (id === 'react') {
+            return {
+              createElement: (...args) => ({ $$el: args }),
+              useState: (init) => [init, () => {}],
+              useEffect: () => {},
+              useCallback: (fn) => fn,
+            }
+          }
+          throw new Error(`Unexpected external require: ${id}`)
+        })
+      },
+    },
+  }
+  try {
+    new Function(clientCode)()
+    assert.ok(loadedModule, 'expected __ModuleLoader__.load to be called')
+    assert.deepEqual([...loadedModule.inject], ['slots', 'locale', 'sessions'])
+
+    const registeredSlots = []
+    const clientCtx = {
+      slots: {
+        inject(_name, fn) {
+          fn()
+          return () => {}
+        },
+        register(meta, component) {
+          registeredSlots.push({ meta, component })
+          return () => {}
+        },
+      },
+      locale: {
+        register() {
+          return () => {}
+        },
+        bind() {
+          return (k) => k
+        },
+      },
+      get() {
+        return undefined
+      },
+      effect() {
+        return () => {}
+      },
+    }
+    loadedModule.apply(clientCtx)
+    const slotNames = registeredSlots.map((s) => s.meta.name)
+    assert.deepEqual(slotNames, ['main', 'sidebar.panellist', 'conversation.view'])
+  } finally {
+    globalThis.window = origWindow
   }
 })

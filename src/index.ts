@@ -1,4 +1,5 @@
 import z from '@deepseek-ai/schemastery'
+import { registerMemoryXApi } from './api-routes.js'
 import { MemoryXClient } from './daemon-client.js'
 import { installLifecycleHook } from './lifecycle-hook.js'
 import { installRecallHook } from './recall-hook.js'
@@ -70,6 +71,7 @@ export function apply(ctx: CordisContext, rawConfig: MemoryXConfig = {}): void {
 
   const recallCtrl = installRecallHook(ctx, client, config, logger)
   installLifecycleHook(ctx, client, recallCtrl, config, logger)
+  registerMemoryXApi(ctx, client, logger)
 
   // Register 3 native tools (`memory_recall`, `memory_write`, `memory_code`) via injected ctx.tools.
   const toolDisposers: Array<() => void> = []
@@ -110,6 +112,8 @@ export {
   findExistingMemoryxBinary,
   platformAssetName,
   resolveMemoryxBinary,
+  versionedAssetName,
 } from './daemon-client.js'
+export { API_BASE, registerMemoryXApi } from './api-routes.js'
 export { SECTION_NAME, VARIABLE_NAME, SECTION_TEXT } from './recall-hook.js'
 export { buildMemoryTools } from './tools.js'
