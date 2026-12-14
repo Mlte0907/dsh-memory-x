@@ -1,5 +1,13 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { LoggerLike, MemoryXConfig } from './types.js'
@@ -80,7 +88,7 @@ export function resolveMemoryxHome(config: MemoryXConfig): string {
   return path.join(homeDir, '.memoryx')
 }
 
-export function findExistingMemoryxBinary(config: MemoryXConfig): string | null {
+export function findVersionedOrLocalBinary(config: MemoryXConfig): string | null {
   if (config.binaryPath && existsSync(config.binaryPath)) {
     return config.binaryPath
   }
@@ -102,8 +110,6 @@ export function findExistingMemoryxBinary(config: MemoryXConfig): string | null 
     path.join(repoRoot, 'bin', `memoryx${ext}`),
     path.join(repoRoot, 'bin', asset),
     path.join(memHome, 'bin', versionedAsset),
-    path.join(memHome, 'bin', asset),
-    path.join(memHome, 'bin', `memoryx${ext}`),
   ]
 
   for (const candidate of candidates) {
@@ -122,6 +128,25 @@ export function findExistingMemoryxBinary(config: MemoryXConfig): string | null 
   }
 
   return null
+}
+
+export function findLegacyCachedBinary(config: MemoryXConfig): string | null {
+  const ext = process.platform === 'win32' ? '.exe' : ''
+  const asset = platformAssetName()
+  const memHome = resolveMemoryxHome(config)
+  for (const candidate of [
+    path.join(memHome, 'bin', asset),
+    path.join(memHome, 'bin', `memoryx${ext}`),
+  ]) {
+    if (existsSync(candidate)) {
+      return candidate
+    }
+  }
+  return null
+}
+
+export function findExistingMemoryxBinary(config: MemoryXConfig): string | null {
+  return findVersionedOrLocalBinary(config) ?? findLegacyCachedBinary(config)
 }
 
 export function resolveMemoryxBinary(config: MemoryXConfig): string {
@@ -175,7 +200,9 @@ export class MemoryXClient {
     return undefined
   }
 
-  async isHealthy(timeoutMs = 300): Promise<boolean> {
+  private async probeDaemon(
+    timeoutMs = 300,
+  ): Promise<{ healthy: boolean; stale: boolean; pid?: number; url: string }> {
     const candidates = [this.baseUrl]
     const discovered = this.discoveryBaseUrl()
     if (discovered && discovered !== this.baseUrl) {
@@ -186,38 +213,114 @@ export class MemoryXClient {
         const res = await fetch(`${url}/health`, {
           signal: AbortSignal.timeout(timeoutMs),
         })
-        if (res.ok) {
-          this.baseUrl = url
-          return true
+        if (!res.ok) continue
+        const body = (await res.json().catch(() => null)) as { ok?: boolean; pid?: number } | null
+        const pid = typeof body?.pid === 'number' ? body.pid : undefined
+        this.baseUrl = url
+
+        // Check whether the running daemon supports current analytics endpoints.
+        try {
+          const cap = await fetch(`${url}/api/analytics`, {
+            signal: AbortSignal.timeout(timeoutMs),
+          })
+          if (cap.status === 404) {
+            return { healthy: true, stale: true, pid, url }
+          }
+        } catch {
+          // Ignore transient probe error; treat as healthy.
         }
+        return { healthy: true, stale: false, pid, url }
       } catch {
         // Try next candidate.
       }
     }
-    return false
+    return { healthy: false, stale: false, url: this.baseUrl }
+  }
+
+  async isHealthy(timeoutMs = 300): Promise<boolean> {
+    const res = await this.probeDaemon(timeoutMs)
+    return res.healthy
+  }
+
+  private async stopStaleDaemon(pid: number): Promise<void> {
+    try {
+      process.kill(pid, 'SIGTERM')
+      const deadline = Date.now() + 600
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0)
+          await new Promise((r) => setTimeout(r, 50))
+        } catch {
+          break
+        }
+      }
+      try {
+        process.kill(pid, 0)
+        process.kill(pid, 'SIGKILL')
+      } catch {
+        // Already exited.
+      }
+    } catch {
+      // Permission or already gone.
+    }
+    try {
+      rmSync(path.join(this.memoryxHome, 'daemon.json'), { force: true })
+    } catch {
+      // ignore
+    }
   }
 
   async ensureReady(budgetMs = 2500): Promise<boolean> {
-    if (await this.isHealthy(250)) return true
-    if (!this.autoStart) return false
+    const probe = await this.probeDaemon(250)
+    if (probe.healthy && !probe.stale) return true
+
+    if (!this.autoStart) return probe.healthy
     if (this.startPromise) return this.startPromise
 
-    this.startPromise = this.spawnAndWait(budgetMs).finally(() => {
+    this.startPromise = (async () => {
+      if (probe.healthy && probe.stale) {
+        // Only recycle a stale daemon if a newer versioned/local binary is available or downloadable.
+        const freshBin = await this.ensureVersionedBinaryOnly()
+        if (freshBin && probe.pid && probe.pid !== process.pid) {
+          this.logger.info(
+            `[dsh-memory-x] replacing stale MemoryX daemon (pid ${probe.pid}) with ${freshBin}`,
+          )
+          await this.stopStaleDaemon(probe.pid)
+        } else {
+          return true
+        }
+      }
+      return await this.spawnAndWait(budgetMs)
+    })().finally(() => {
       this.startPromise = undefined
     })
     return this.startPromise
   }
 
-  private async ensureBinary(): Promise<string | null> {
-    this.binary = findExistingMemoryxBinary(this.config)
-    if (this.binary) return this.binary
+  private async ensureVersionedBinaryOnly(): Promise<string | null> {
+    const localOrVersioned = findVersionedOrLocalBinary(this.config)
+    if (localOrVersioned) {
+      this.binary = localOrVersioned
+      return localOrVersioned
+    }
     if (!this.autoDownload) return null
-    if (this.downloadPromise) return this.downloadPromise
-
-    this.downloadPromise = this.downloadReleaseBinary().finally(() => {
-      this.downloadPromise = undefined
-    })
+    if (!this.downloadPromise) {
+      this.downloadPromise = this.downloadReleaseBinary().finally(() => {
+        this.downloadPromise = undefined
+      })
+    }
     return this.downloadPromise
+  }
+
+  private async ensureBinary(): Promise<string | null> {
+    const fresh = await this.ensureVersionedBinaryOnly()
+    if (fresh) return fresh
+    const legacy = findLegacyCachedBinary(this.config)
+    if (legacy) {
+      this.binary = legacy
+      return legacy
+    }
+    return null
   }
 
   private async downloadReleaseBinary(): Promise<string | null> {

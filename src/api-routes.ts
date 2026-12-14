@@ -36,6 +36,75 @@ async function parseJsonBody(request: Request): Promise<Record<string, unknown>>
   return parsed as Record<string, unknown>
 }
 
+const HALL_LABELS: Array<[string, string]> = [
+  ['atlas', '项目全景'],
+  ['decisions', '核心决策'],
+  ['pitfalls', '踩坑档案'],
+  ['golden_cases', '优秀案例'],
+  ['profile', '偏好规范'],
+  ['episodes', '会话片段'],
+]
+
+async function buildFallbackAnalytics(client: MemoryXClient): Promise<Record<string, unknown>> {
+  const [stats, wings, memories] = await Promise.all([
+    client.getStats(),
+    client.getWings(),
+    client.getMemories({ limit: 150 }),
+  ])
+  const today = new Date()
+  const heatmap_42d = Array.from({ length: 42 }, (_, idx) => {
+    const d = new Date(today.getTime() - (41 - idx) * 86_400_000)
+    return {
+      date: d.toISOString().slice(0, 10),
+      new_memories: 0,
+      new_drawers: 0,
+      tokens_saved: 0,
+    }
+  })
+  for (const m of memories) {
+    const day = typeof m.created_at === 'string' ? m.created_at.slice(0, 10) : ''
+    const slot = heatmap_42d.find((d) => d.date === day)
+    if (slot) slot.new_memories += 1
+  }
+  const activeCount = Number(stats.active_memories_count ?? memories.length ?? 0)
+  const hallCounts = new Map<string, number>()
+  for (const m of memories) {
+    const h = String(m.hall ?? '')
+    hallCounts.set(h, (hallCounts.get(h) ?? 0) + 1)
+  }
+  const hall_breakdown = HALL_LABELS.map(([hall, label_zh]) => {
+    const count = hallCounts.get(hall) ?? 0
+    const percent = activeCount > 0 ? Math.round((count / activeCount) * 1000) / 10 : 0
+    return { hall, label_zh, count, percent, total_recalls: 0, avg_strength: 1.0 }
+  })
+  const wing_breakdown = wings.map((w) => {
+    const slug = String(w.slug ?? 'global')
+    return {
+      slug,
+      name: String(w.name ?? slug),
+      memories_count: memories.filter((m) => m.wing_slug === slug).length,
+      drawers_count: 0,
+      tokens_saved: 0,
+    }
+  })
+  const reinforced = memories.filter((m) => Number(m.recall_count ?? 0) > 0).length
+  return {
+    stats,
+    daily_7d: heatmap_42d.slice(-7),
+    heatmap_42d,
+    hall_breakdown,
+    wing_breakdown,
+    top_keywords: [],
+    recent_tunnels: [],
+    health: {
+      active_fresh: Math.max(0, activeCount - reinforced),
+      active_reinforced: reinforced,
+      superseded: Number(stats.superseded_memories_count ?? 0),
+      archived: Number(stats.archived_memories_count ?? 0),
+    },
+  }
+}
+
 export function registerMemoryXApi(
   ctx: CordisContext,
   client: MemoryXClient,
@@ -192,13 +261,38 @@ export function registerMemoryXApi(
       if (!healthy) {
         return jsonResponse({ ok: false, error: 'MemoryX daemon is not running yet' }, 502)
       }
-      const analytics = await client.getAnalytics()
-      return jsonResponse({ ok: true, version: readPackageVersion(), analytics })
+      try {
+        const analytics = await client.getAnalytics()
+        return jsonResponse({ ok: true, version: readPackageVersion(), analytics })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('HTTP 404')) {
+          const analytics = await buildFallbackAnalytics(client)
+          return jsonResponse({ ok: true, version: readPackageVersion(), analytics })
+        }
+        throw err
+      }
     })
 
     addRoute('/setup', ['GET'], async () => {
-      const setup = await client.getSetup()
-      return jsonResponse(setup)
+      try {
+        const setup = await client.getSetup()
+        return jsonResponse(setup)
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('HTTP 404')) {
+          const fallbackBin = '~/.memoryx/bin/memoryx-linux-x64'
+          return jsonResponse({
+            ok: true,
+            binary_path: fallbackBin,
+            vault_dir: '~/.memoryx/vault',
+            claude_code: `claude mcp add memoryx -- "${fallbackBin}" mcp --cwd .`,
+            cursor: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ['mcp'] } } }, null, 2),
+            antigravity: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ['mcp'] } } }, null, 2),
+          })
+        }
+        throw err
+      }
     })
 
     addRoute('/drawer', ['GET'], async (_req, url) => {

@@ -110,6 +110,8 @@ export function apply(ctx: CordisContext, rawConfig: MemoryXConfig = {}): void {
 export {
   MemoryXClient,
   findExistingMemoryxBinary,
+  findLegacyCachedBinary,
+  findVersionedOrLocalBinary,
   platformAssetName,
   resolveMemoryxBinary,
   versionedAssetName,

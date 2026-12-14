@@ -3,7 +3,15 @@ import z from "@deepseek-ai/schemastery";
 
 // src/daemon-client.ts
 import { spawn } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  writeFileSync
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 var DEFAULT_RELEASE_REPO = "Mlte0907/dsh-memory-x";
@@ -33,7 +41,7 @@ function resolveMemoryxHome(config) {
   const homeDir = process.env.HOME || process.env.USERPROFILE || "";
   return path.join(homeDir, ".memoryx");
 }
-function findExistingMemoryxBinary(config) {
+function findVersionedOrLocalBinary(config) {
   if (config.binaryPath && existsSync(config.binaryPath)) {
     return config.binaryPath;
   }
@@ -52,9 +60,7 @@ function findExistingMemoryxBinary(config) {
     path.join(repoRoot, "target", "debug", `memoryx${ext}`),
     path.join(repoRoot, "bin", `memoryx${ext}`),
     path.join(repoRoot, "bin", asset),
-    path.join(memHome, "bin", versionedAsset),
-    path.join(memHome, "bin", asset),
-    path.join(memHome, "bin", `memoryx${ext}`)
+    path.join(memHome, "bin", versionedAsset)
   ];
   for (const candidate of candidates) {
     if (existsSync(candidate)) {
@@ -70,6 +76,23 @@ function findExistingMemoryxBinary(config) {
     }
   }
   return null;
+}
+function findLegacyCachedBinary(config) {
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const asset = platformAssetName();
+  const memHome = resolveMemoryxHome(config);
+  for (const candidate of [
+    path.join(memHome, "bin", asset),
+    path.join(memHome, "bin", `memoryx${ext}`)
+  ]) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
+}
+function findExistingMemoryxBinary(config) {
+  return findVersionedOrLocalBinary(config) ?? findLegacyCachedBinary(config);
 }
 function resolveMemoryxBinary(config) {
   const existing = findExistingMemoryxBinary(config);
@@ -116,7 +139,7 @@ var MemoryXClient = class {
     }
     return void 0;
   }
-  async isHealthy(timeoutMs = 300) {
+  async probeDaemon(timeoutMs = 300) {
     const candidates = [this.baseUrl];
     const discovered = this.discoveryBaseUrl();
     if (discovered && discovered !== this.baseUrl) {
@@ -127,33 +150,99 @@ var MemoryXClient = class {
         const res = await fetch(`${url}/health`, {
           signal: AbortSignal.timeout(timeoutMs)
         });
-        if (res.ok) {
-          this.baseUrl = url;
-          return true;
+        if (!res.ok) continue;
+        const body = await res.json().catch(() => null);
+        const pid = typeof body?.pid === "number" ? body.pid : void 0;
+        this.baseUrl = url;
+        try {
+          const cap = await fetch(`${url}/api/analytics`, {
+            signal: AbortSignal.timeout(timeoutMs)
+          });
+          if (cap.status === 404) {
+            return { healthy: true, stale: true, pid, url };
+          }
+        } catch {
         }
+        return { healthy: true, stale: false, pid, url };
       } catch {
       }
     }
-    return false;
+    return { healthy: false, stale: false, url: this.baseUrl };
+  }
+  async isHealthy(timeoutMs = 300) {
+    const res = await this.probeDaemon(timeoutMs);
+    return res.healthy;
+  }
+  async stopStaleDaemon(pid) {
+    try {
+      process.kill(pid, "SIGTERM");
+      const deadline = Date.now() + 600;
+      while (Date.now() < deadline) {
+        try {
+          process.kill(pid, 0);
+          await new Promise((r) => setTimeout(r, 50));
+        } catch {
+          break;
+        }
+      }
+      try {
+        process.kill(pid, 0);
+        process.kill(pid, "SIGKILL");
+      } catch {
+      }
+    } catch {
+    }
+    try {
+      rmSync(path.join(this.memoryxHome, "daemon.json"), { force: true });
+    } catch {
+    }
   }
   async ensureReady(budgetMs = 2500) {
-    if (await this.isHealthy(250)) return true;
-    if (!this.autoStart) return false;
+    const probe = await this.probeDaemon(250);
+    if (probe.healthy && !probe.stale) return true;
+    if (!this.autoStart) return probe.healthy;
     if (this.startPromise) return this.startPromise;
-    this.startPromise = this.spawnAndWait(budgetMs).finally(() => {
+    this.startPromise = (async () => {
+      if (probe.healthy && probe.stale) {
+        const freshBin = await this.ensureVersionedBinaryOnly();
+        if (freshBin && probe.pid && probe.pid !== process.pid) {
+          this.logger.info(
+            `[dsh-memory-x] replacing stale MemoryX daemon (pid ${probe.pid}) with ${freshBin}`
+          );
+          await this.stopStaleDaemon(probe.pid);
+        } else {
+          return true;
+        }
+      }
+      return await this.spawnAndWait(budgetMs);
+    })().finally(() => {
       this.startPromise = void 0;
     });
     return this.startPromise;
   }
-  async ensureBinary() {
-    this.binary = findExistingMemoryxBinary(this.config);
-    if (this.binary) return this.binary;
+  async ensureVersionedBinaryOnly() {
+    const localOrVersioned = findVersionedOrLocalBinary(this.config);
+    if (localOrVersioned) {
+      this.binary = localOrVersioned;
+      return localOrVersioned;
+    }
     if (!this.autoDownload) return null;
-    if (this.downloadPromise) return this.downloadPromise;
-    this.downloadPromise = this.downloadReleaseBinary().finally(() => {
-      this.downloadPromise = void 0;
-    });
+    if (!this.downloadPromise) {
+      this.downloadPromise = this.downloadReleaseBinary().finally(() => {
+        this.downloadPromise = void 0;
+      });
+    }
     return this.downloadPromise;
+  }
+  async ensureBinary() {
+    const fresh = await this.ensureVersionedBinaryOnly();
+    if (fresh) return fresh;
+    const legacy = findLegacyCachedBinary(this.config);
+    if (legacy) {
+      this.binary = legacy;
+      return legacy;
+    }
+    return null;
   }
   async downloadReleaseBinary() {
     const asset = platformAssetName();
@@ -395,6 +484,73 @@ async function parseJsonBody(request) {
   }
   return parsed;
 }
+var HALL_LABELS = [
+  ["atlas", "\u9879\u76EE\u5168\u666F"],
+  ["decisions", "\u6838\u5FC3\u51B3\u7B56"],
+  ["pitfalls", "\u8E29\u5751\u6863\u6848"],
+  ["golden_cases", "\u4F18\u79C0\u6848\u4F8B"],
+  ["profile", "\u504F\u597D\u89C4\u8303"],
+  ["episodes", "\u4F1A\u8BDD\u7247\u6BB5"]
+];
+async function buildFallbackAnalytics(client) {
+  const [stats, wings, memories] = await Promise.all([
+    client.getStats(),
+    client.getWings(),
+    client.getMemories({ limit: 150 })
+  ]);
+  const today = /* @__PURE__ */ new Date();
+  const heatmap_42d = Array.from({ length: 42 }, (_, idx) => {
+    const d = new Date(today.getTime() - (41 - idx) * 864e5);
+    return {
+      date: d.toISOString().slice(0, 10),
+      new_memories: 0,
+      new_drawers: 0,
+      tokens_saved: 0
+    };
+  });
+  for (const m of memories) {
+    const day = typeof m.created_at === "string" ? m.created_at.slice(0, 10) : "";
+    const slot = heatmap_42d.find((d) => d.date === day);
+    if (slot) slot.new_memories += 1;
+  }
+  const activeCount = Number(stats.active_memories_count ?? memories.length ?? 0);
+  const hallCounts = /* @__PURE__ */ new Map();
+  for (const m of memories) {
+    const h = String(m.hall ?? "");
+    hallCounts.set(h, (hallCounts.get(h) ?? 0) + 1);
+  }
+  const hall_breakdown = HALL_LABELS.map(([hall, label_zh]) => {
+    const count = hallCounts.get(hall) ?? 0;
+    const percent = activeCount > 0 ? Math.round(count / activeCount * 1e3) / 10 : 0;
+    return { hall, label_zh, count, percent, total_recalls: 0, avg_strength: 1 };
+  });
+  const wing_breakdown = wings.map((w) => {
+    const slug = String(w.slug ?? "global");
+    return {
+      slug,
+      name: String(w.name ?? slug),
+      memories_count: memories.filter((m) => m.wing_slug === slug).length,
+      drawers_count: 0,
+      tokens_saved: 0
+    };
+  });
+  const reinforced = memories.filter((m) => Number(m.recall_count ?? 0) > 0).length;
+  return {
+    stats,
+    daily_7d: heatmap_42d.slice(-7),
+    heatmap_42d,
+    hall_breakdown,
+    wing_breakdown,
+    top_keywords: [],
+    recent_tunnels: [],
+    health: {
+      active_fresh: Math.max(0, activeCount - reinforced),
+      active_reinforced: reinforced,
+      superseded: Number(stats.superseded_memories_count ?? 0),
+      archived: Number(stats.archived_memories_count ?? 0)
+    }
+  };
+}
 function registerMemoryXApi(ctx, client, logger) {
   const attach = (targetCtx) => {
     const connection = targetCtx.get?.("connection");
@@ -527,12 +683,37 @@ function registerMemoryXApi(ctx, client, logger) {
       if (!healthy) {
         return jsonResponse({ ok: false, error: "MemoryX daemon is not running yet" }, 502);
       }
-      const analytics = await client.getAnalytics();
-      return jsonResponse({ ok: true, version: readPackageVersion(), analytics });
+      try {
+        const analytics = await client.getAnalytics();
+        return jsonResponse({ ok: true, version: readPackageVersion(), analytics });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("HTTP 404")) {
+          const analytics = await buildFallbackAnalytics(client);
+          return jsonResponse({ ok: true, version: readPackageVersion(), analytics });
+        }
+        throw err;
+      }
     });
     addRoute("/setup", ["GET"], async () => {
-      const setup = await client.getSetup();
-      return jsonResponse(setup);
+      try {
+        const setup = await client.getSetup();
+        return jsonResponse(setup);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("HTTP 404")) {
+          const fallbackBin = "~/.memoryx/bin/memoryx-linux-x64";
+          return jsonResponse({
+            ok: true,
+            binary_path: fallbackBin,
+            vault_dir: "~/.memoryx/vault",
+            claude_code: `claude mcp add memoryx -- "${fallbackBin}" mcp --cwd .`,
+            cursor: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ["mcp"] } } }, null, 2),
+            antigravity: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ["mcp"] } } }, null, 2)
+          });
+        }
+        throw err;
+      }
     });
     addRoute("/drawer", ["GET"], async (_req, url) => {
       const id = url.searchParams.get("id")?.trim();
@@ -1113,6 +1294,8 @@ export {
   apply,
   buildMemoryTools,
   findExistingMemoryxBinary,
+  findLegacyCachedBinary,
+  findVersionedOrLocalBinary,
   inject,
   name,
   platformAssetName,

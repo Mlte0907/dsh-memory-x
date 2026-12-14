@@ -6,7 +6,7 @@
 
 ## 直接安装到 DeepSeek Harness (DSH)
 
-### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.5`）
+### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.6`）
 
 ```bash
 # 桌面端 (desktop profile)

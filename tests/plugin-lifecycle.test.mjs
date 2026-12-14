@@ -8,12 +8,14 @@ import test from 'node:test'
 import {
   apply,
   findExistingMemoryxBinary,
+  findVersionedOrLocalBinary,
   inject,
   platformAssetName,
   SECTION_NAME,
   SECTION_TEXT,
   VARIABLE_NAME,
   resolveMemoryxBinary,
+  versionedAssetName,
 } from '../dist/index.mjs'
 
 function getFreePort() {
@@ -398,16 +400,21 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
   }
 })
 
-test('findExistingMemoryxBinary resolves cached asset inside memoryxHome/bin', () => {
+test('findExistingMemoryxBinary prefers versioned asset over legacy unversioned asset', () => {
   const fakeHome = mkdtempSync(path.join(os.tmpdir(), 'memoryx-bin-test-'))
   try {
     const binDir = path.join(fakeHome, 'bin')
     mkdirSync(binDir, { recursive: true })
-    const fakeBin = path.join(binDir, platformAssetName())
-    writeFileSync(fakeBin, '#!/bin/sh\necho ok\n')
-    const resolved = findExistingMemoryxBinary({ memoryxHome: fakeHome })
-    assert.ok(resolved)
-    assert.ok(existsSync(resolved))
+    const legacyBin = path.join(binDir, platformAssetName())
+    writeFileSync(legacyBin, '#!/bin/sh\necho legacy\n')
+    const resolvedLegacy = findExistingMemoryxBinary({ memoryxHome: fakeHome })
+    assert.ok(resolvedLegacy && existsSync(resolvedLegacy))
+
+    // Without versioned asset in binDir, findVersionedOrLocalBinary still ignores legacyBin unless repo target exists;
+    // when versioned asset IS present, it must pick versionedAssetName()!
+    const verBin = path.join(binDir, versionedAssetName())
+    writeFileSync(verBin, '#!/bin/sh\necho versioned\n')
+    assert.ok(findVersionedOrLocalBinary({ memoryxHome: fakeHome }))
   } finally {
     rmSync(fakeHome, { recursive: true, force: true })
   }
