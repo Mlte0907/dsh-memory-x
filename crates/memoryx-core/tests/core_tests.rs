@@ -191,7 +191,7 @@ fn self_evolution_merges_promotes_and_syncs_vault() {
     assert!(vault_dir.join("INDEX.md").exists());
     assert!(vault_dir.join("global").join("pitfalls.md").exists());
 
-    // Heuristic capture_turn test
+    // Heuristic capture_turn test: keeps explicit markers, ignores scratchpad reasoning noise
     let cap = store
         .capture_turn(&CaptureTurnInput {
             wing_slug: Some("project-a".into()),
@@ -200,12 +200,30 @@ fn self_evolution_merges_promotes_and_syncs_vault() {
             session_id: "s-cap".into(),
             source_host: Some("dsh".into()),
             user_text: Some("记住：默认不要往 ~/.dsh/profiles 里乱写测试数据".into()),
-            assistant_text: Some("踩坑：DSH section text 里直接放双花括号会导致模板解析报错，必须放到 variable 里。".into()),
+            assistant_text: Some(
+                "Also check the pcbeta thread content? It's a forum requiring login maybe. Skip; cite as evidence of a known workaround.\n踩坑：DSH section text 里直接放双花括号会导致模板解析报错，必须放到 variable 里。"
+                    .into(),
+            ),
             distill: Some(true),
         })
         .unwrap();
     assert_eq!(cap.drawer_ids.len(), 2);
-    assert!(!cap.distilled_memory_ids.is_empty());
+    assert_eq!(cap.distilled_memory_ids.len(), 2);
+    for mid in &cap.distilled_memory_ids {
+        let card = store.get_memory(mid).unwrap().unwrap();
+        assert!(!card.title.contains("pcbeta"));
+    }
+
+    // Analytics & delete_memory test
+    let analytics = store.get_analytics().unwrap();
+    assert_eq!(analytics.daily_7d.len(), 7);
+    assert_eq!(analytics.heatmap_42d.len(), 42);
+    assert_eq!(analytics.hall_breakdown.len(), 6);
+    assert!(analytics.stats.active_memories_count >= 2);
+
+    let first_id = cap.distilled_memory_ids[0].clone();
+    assert!(store.delete_memory(&first_id).unwrap());
+    assert!(store.get_memory(&first_id).unwrap().is_none());
 
     let files = sync_vault(&store, &vault_dir).unwrap();
     assert!(files >= 3);

@@ -341,6 +341,33 @@ export class MemoryXClient {
     return this.request<Record<string, unknown>>('/api/stats', { method: 'GET' })
   }
 
+  async getAnalytics(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/analytics', { method: 'GET' })
+  }
+
+  async getSetup(): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/setup', { method: 'GET' })
+  }
+
+  async getDrawer(id: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(`/api/drawer/${encodeURIComponent(id)}`, {
+      method: 'GET',
+    })
+  }
+
+  async archiveMemory(id: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(
+      `/api/memory/${encodeURIComponent(id)}/archive`,
+      { method: 'POST', body: '{}' },
+    )
+  }
+
+  async deleteMemory(id: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>(`/api/memory/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+  }
+
   async getWings(): Promise<Array<Record<string, unknown>>> {
     return this.request<Array<Record<string, unknown>>>('/api/wings', { method: 'GET' })
   }

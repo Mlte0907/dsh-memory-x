@@ -262,6 +262,28 @@ var MemoryXClient = class {
   async getStats() {
     return this.request("/api/stats", { method: "GET" });
   }
+  async getAnalytics() {
+    return this.request("/api/analytics", { method: "GET" });
+  }
+  async getSetup() {
+    return this.request("/api/setup", { method: "GET" });
+  }
+  async getDrawer(id) {
+    return this.request(`/api/drawer/${encodeURIComponent(id)}`, {
+      method: "GET"
+    });
+  }
+  async archiveMemory(id) {
+    return this.request(
+      `/api/memory/${encodeURIComponent(id)}/archive`,
+      { method: "POST", body: "{}" }
+    );
+  }
+  async deleteMemory(id) {
+    return this.request(`/api/memory/${encodeURIComponent(id)}`, {
+      method: "DELETE"
+    });
+  }
   async getWings() {
     return this.request("/api/wings", { method: "GET" });
   }
@@ -500,6 +522,38 @@ function registerMemoryXApi(ctx, client, logger) {
       const report = await client.evolve(wingSlug);
       return jsonResponse({ ok: true, report });
     });
+    addRoute("/analytics", ["GET"], async () => {
+      const healthy = await client.ensureReady(2e3);
+      if (!healthy) {
+        return jsonResponse({ ok: false, error: "MemoryX daemon is not running yet" }, 502);
+      }
+      const analytics = await client.getAnalytics();
+      return jsonResponse({ ok: true, version: readPackageVersion(), analytics });
+    });
+    addRoute("/setup", ["GET"], async () => {
+      const setup = await client.getSetup();
+      return jsonResponse(setup);
+    });
+    addRoute("/drawer", ["GET"], async (_req, url) => {
+      const id = url.searchParams.get("id")?.trim();
+      if (!id) return jsonResponse({ ok: false, error: "id is required" }, 400);
+      const drawer = await client.getDrawer(id);
+      return jsonResponse({ ok: true, drawer });
+    });
+    addRoute("/memory/archive", ["POST"], async (request) => {
+      const body = await parseJsonBody(request);
+      const id = String(body.id ?? "").trim();
+      if (!id) return jsonResponse({ ok: false, error: "id is required" }, 400);
+      const res = await client.archiveMemory(id);
+      return jsonResponse(res);
+    });
+    addRoute("/memory/delete", ["POST"], async (request) => {
+      const body = await parseJsonBody(request);
+      const id = String(body.id ?? "").trim();
+      if (!id) return jsonResponse({ ok: false, error: "id is required" }, 400);
+      const res = await client.deleteMemory(id);
+      return jsonResponse(res);
+    });
     targetCtx.effect(() => () => {
       for (const d of disposers) {
         try {
@@ -598,8 +652,11 @@ function installLifecycleHook(ctx, client, recallCtrl, config, logger) {
         }
         return;
       }
+      if (t.includes("reasoning") || t.includes("thinking") || t.includes("thought") || t.includes("tool") || t.includes("delta") || t.includes("chunk") || t.includes("stream")) {
+        return;
+      }
       const role = event.data?.role ?? (t.includes("user") ? "user" : t.includes("assistant") ? "assistant" : void 0);
-      if (!role) return;
+      if (!role || role !== "user" && role !== "assistant") return;
       const text = extractTextFromEventData(event.data).trim();
       if (!text) return;
       const buf = getBuf(sid, cwd);

@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use memoryx_core::{
     estimate_tokens, run_code, sync_vault, CaptureTurnInput, Hall, MemoryStatus, MemoryStore,
@@ -146,8 +146,12 @@ pub async fn run_daemon(bind_host: &str, port: u16) -> Result<(), Box<dyn std::e
         .route("/", get(get_dashboard))
         .route("/health", get(get_health))
         .route("/api/stats", get(get_stats))
+        .route("/api/analytics", get(get_analytics))
+        .route("/api/setup", get(get_setup))
         .route("/api/wings", get(get_wings))
         .route("/api/memories", get(get_memories))
+        .route("/api/memory/:id", delete(delete_memory))
+        .route("/api/memory/:id/archive", post(post_archive_memory))
         .route("/api/brief", get(get_brief))
         .route("/api/drawer/:id", get(get_drawer))
         .route("/api/recall", post(post_recall))
@@ -183,7 +187,24 @@ pub async fn run_daemon(bind_host: &str, port: u16) -> Result<(), Box<dyn std::e
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 async fn get_dashboard() -> Html<&'static str> {
@@ -207,6 +228,74 @@ async fn get_stats(State(st): State<DaemonState>) -> impl IntoResponse {
             Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
         },
         Err(e) => e.into_response(),
+    }
+}
+
+async fn get_analytics(State(st): State<DaemonState>) -> impl IntoResponse {
+    let guard = st.store.lock().map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned"));
+    match guard {
+        Ok(g) => match g.get_analytics() {
+            Ok(a) => Json(a).into_response(),
+            Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        },
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn get_setup(State(st): State<DaemonState>) -> impl IntoResponse {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "memoryx".to_string());
+    let vault = st.vault_dir.display().to_string();
+    let mcp_json = serde_json::json!({
+        "mcpServers": {
+            "memoryx": {
+                "command": exe,
+                "args": ["mcp"]
+            }
+        }
+    });
+    Json(serde_json::json!({
+        "ok": true,
+        "binary_path": exe,
+        "vault_dir": vault,
+        "claude_code": format!("claude mcp add memoryx -- \"{exe}\" mcp --cwd ."),
+        "cursor": serde_json::to_string_pretty(&mcp_json).unwrap_or_default(),
+        "antigravity": serde_json::to_string_pretty(&mcp_json).unwrap_or_default(),
+    }))
+}
+
+async fn post_archive_memory(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.archive_memory(&id) {
+        Ok(()) => {
+            let _ = sync_vault(&g, &st.vault_dir);
+            Json(serde_json::json!({ "ok": true, "id": id })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn delete_memory(
+    State(st): State<DaemonState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.delete_memory(&id) {
+        Ok(deleted) => {
+            let _ = sync_vault(&g, &st.vault_dir);
+            Json(serde_json::json!({ "ok": deleted, "id": id })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 

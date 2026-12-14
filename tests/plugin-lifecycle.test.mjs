@@ -340,6 +340,21 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
     const evolveApiJson = await callRoute('POST', '/api/memoryx/evolve', {})
     assert.equal(evolveApiJson.ok, true)
 
+    const analyticsJson = await callRoute('GET', '/api/memoryx/analytics')
+    assert.equal(analyticsJson.ok, true)
+    assert.equal(analyticsJson.analytics.daily_7d.length, 7)
+    assert.equal(analyticsJson.analytics.heatmap_42d.length, 42)
+    assert.equal(analyticsJson.analytics.hall_breakdown.length, 6)
+
+    const setupJson = await callRoute('GET', '/api/memoryx/setup')
+    assert.equal(setupJson.ok, true)
+    assert.ok(setupJson.claude_code.includes('mcp'))
+
+    const delJson = await callRoute('POST', '/api/memoryx/memory/delete', {
+      id: saveApiJson.card.id,
+    })
+    assert.equal(delJson.ok, true)
+
     // Verify Markdown Vault mirror exists
     assert.ok(existsSync(path.join(tmpHome, 'vault', 'INDEX.md')))
 

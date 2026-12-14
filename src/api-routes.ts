@@ -187,6 +187,43 @@ export function registerMemoryXApi(
       return jsonResponse({ ok: true, report })
     })
 
+    addRoute('/analytics', ['GET'], async () => {
+      const healthy = await client.ensureReady(2000)
+      if (!healthy) {
+        return jsonResponse({ ok: false, error: 'MemoryX daemon is not running yet' }, 502)
+      }
+      const analytics = await client.getAnalytics()
+      return jsonResponse({ ok: true, version: readPackageVersion(), analytics })
+    })
+
+    addRoute('/setup', ['GET'], async () => {
+      const setup = await client.getSetup()
+      return jsonResponse(setup)
+    })
+
+    addRoute('/drawer', ['GET'], async (_req, url) => {
+      const id = url.searchParams.get('id')?.trim()
+      if (!id) return jsonResponse({ ok: false, error: 'id is required' }, 400)
+      const drawer = await client.getDrawer(id)
+      return jsonResponse({ ok: true, drawer })
+    })
+
+    addRoute('/memory/archive', ['POST'], async (request) => {
+      const body = await parseJsonBody(request)
+      const id = String(body.id ?? '').trim()
+      if (!id) return jsonResponse({ ok: false, error: 'id is required' }, 400)
+      const res = await client.archiveMemory(id)
+      return jsonResponse(res)
+    })
+
+    addRoute('/memory/delete', ['POST'], async (request) => {
+      const body = await parseJsonBody(request)
+      const id = String(body.id ?? '').trim()
+      if (!id) return jsonResponse({ ok: false, error: 'id is required' }, 400)
+      const res = await client.deleteMemory(id)
+      return jsonResponse(res)
+    })
+
     targetCtx.effect(() => () => {
       for (const d of disposers) {
         try {

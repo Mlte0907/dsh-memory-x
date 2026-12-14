@@ -1,15 +1,17 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::tokenizer::{decode_f32_le, embed_local, encode_f32_le, l2_normalize, tokenize_for_fts};
 use crate::types::{
-    BrainStats, Drawer, Hall, MemoryCard, MemoryStatus, MemoryXError, ProjectBrief, Result, Room,
-    SaveMemoryInput, Tunnel, TunnelRelation, Wing,
+    BrainAnalytics, BrainStats, DailyActivity, Drawer, Hall, HallBreakdown, HealthBreakdown,
+    MemoryCard, MemoryStatus, MemoryXError, ProjectBrief, Result, Room, SaveMemoryInput, Tunnel,
+    TunnelRelation, Wing, WingBreakdown,
 };
 
 pub const GLOBAL_WING: &str = "global";
@@ -554,11 +556,39 @@ impl MemoryStore {
 
     pub fn archive_memory(&self, id: &str) -> Result<()> {
         let now = Utc::now().to_rfc3339();
+        let wing: Option<String> = self
+            .conn
+            .query_row("SELECT wing_slug FROM memories WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
         self.conn.execute(
             "UPDATE memories SET status = 'archived', valid_until = ?2, updated_at = ?2 WHERE id = ?1",
             params![id, now],
         )?;
+        if let Some(w) = wing {
+            let _ = self.mark_brief_stale(&w);
+        }
         Ok(())
+    }
+
+    pub fn delete_memory(&self, id: &str) -> Result<bool> {
+        let wing: Option<String> = self
+            .conn
+            .query_row("SELECT wing_slug FROM memories WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        let Some(wing_slug) = wing else {
+            return Ok(false);
+        };
+        self.conn.execute("DELETE FROM memories_fts WHERE memory_id = ?1", params![id])?;
+        self.conn.execute("DELETE FROM memory_vectors WHERE memory_id = ?1", params![id])?;
+        self.conn.execute(
+            "DELETE FROM session_working_memories WHERE memory_id = ?1",
+            params![id],
+        )?;
+        let changed = self.conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
+        if changed > 0 {
+            let _ = self.mark_brief_stale(&wing_slug);
+        }
+        Ok(changed > 0)
     }
 
     pub fn update_memory_strength_and_keywords(
@@ -812,6 +842,197 @@ impl MemoryStore {
             total_recalls,
             est_tokens_saved,
             hall_counts,
+        })
+    }
+
+    pub fn get_analytics(&self) -> Result<BrainAnalytics> {
+        let stats = self.get_stats()?;
+
+        // Build continuous 42-day UTC calendar window ending today.
+        let today = Utc::now().date_naive();
+        let start_day = today - Duration::days(41);
+        let start_iso = format!("{}T00:00:00Z", start_day.format("%Y-%m-%d"));
+
+        let mut mem_by_day: HashMap<String, i64> = HashMap::new();
+        let mut stmt_m = self.conn.prepare(
+            "SELECT substr(created_at, 1, 10) AS d, COUNT(*) FROM memories WHERE created_at >= ?1 GROUP BY d",
+        )?;
+        for row in stmt_m.query_map(params![start_iso], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (d, c) = row?;
+            mem_by_day.insert(d, c);
+        }
+
+        let mut drw_by_day: HashMap<String, i64> = HashMap::new();
+        let mut stmt_d = self.conn.prepare(
+            "SELECT substr(created_at, 1, 10) AS d, COUNT(*) FROM drawers WHERE created_at >= ?1 GROUP BY d",
+        )?;
+        for row in stmt_d.query_map(params![start_iso], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (d, c) = row?;
+            drw_by_day.insert(d, c);
+        }
+
+        let mut tok_by_day: HashMap<String, i64> = HashMap::new();
+        let mut stmt_t = self.conn.prepare(
+            "SELECT substr(created_at, 1, 10) AS d, COALESCE(SUM(est_tokens_saved), 0) FROM token_savings_log WHERE created_at >= ?1 GROUP BY d",
+        )?;
+        for row in stmt_t.query_map(params![start_iso], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (d, s) = row?;
+            tok_by_day.insert(d, s);
+        }
+
+        let mut heatmap_42d = Vec::with_capacity(42);
+        for offset in 0..42 {
+            let day = (start_day + Duration::days(offset))
+                .format("%Y-%m-%d")
+                .to_string();
+            heatmap_42d.push(DailyActivity {
+                new_memories: *mem_by_day.get(&day).unwrap_or(&0),
+                new_drawers: *drw_by_day.get(&day).unwrap_or(&0),
+                tokens_saved: *tok_by_day.get(&day).unwrap_or(&0),
+                date: day,
+            });
+        }
+        let daily_7d = heatmap_42d[heatmap_42d.len().saturating_sub(7)..].to_vec();
+
+        // Hall breakdown across all 6 halls
+        let mut hall_map: HashMap<String, (i64, i64, f64)> = HashMap::new();
+        let mut stmt_h = self.conn.prepare(
+            "SELECT hall, COUNT(*), COALESCE(SUM(recall_count), 0), COALESCE(AVG(strength), 1.0) FROM memories WHERE status = 'active' GROUP BY hall",
+        )?;
+        for row in stmt_h.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, f64>(3)?,
+            ))
+        })? {
+            let (h, c, rec, strg) = row?;
+            hall_map.insert(h, (c, rec, strg));
+        }
+
+        let total_active = stats.active_memories_count.max(0) as f64;
+        let mut hall_breakdown = Vec::with_capacity(Hall::ALL.len());
+        for h in Hall::ALL {
+            let (count, total_recalls, avg_strength) =
+                hall_map.get(h.as_str()).copied().unwrap_or((0, 0, 1.0));
+            let percent = if total_active > 0.0 {
+                ((count as f64 / total_active) * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            hall_breakdown.push(HallBreakdown {
+                hall: h.as_str().to_string(),
+                label_zh: h.label_zh().to_string(),
+                count,
+                percent,
+                total_recalls,
+                avg_strength: (avg_strength * 100.0).round() / 100.0,
+            });
+        }
+
+        // Wing breakdown
+        let mut wing_mem_counts: HashMap<String, i64> = HashMap::new();
+        let mut stmt_wm = self
+            .conn
+            .prepare("SELECT wing_slug, COUNT(*) FROM memories WHERE status = 'active' GROUP BY wing_slug")?;
+        for row in stmt_wm.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (w, c) = row?;
+            wing_mem_counts.insert(w, c);
+        }
+
+        let mut wing_drw_counts: HashMap<String, i64> = HashMap::new();
+        let mut stmt_wd = self
+            .conn
+            .prepare("SELECT wing_slug, COUNT(*) FROM drawers GROUP BY wing_slug")?;
+        for row in stmt_wd.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (w, c) = row?;
+            wing_drw_counts.insert(w, c);
+        }
+
+        let mut wing_tok_counts: HashMap<String, i64> = HashMap::new();
+        let mut stmt_wt = self
+            .conn
+            .prepare("SELECT wing_slug, COALESCE(SUM(est_tokens_saved), 0) FROM token_savings_log GROUP BY wing_slug")?;
+        for row in stmt_wt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))? {
+            let (w, c) = row?;
+            wing_tok_counts.insert(w, c);
+        }
+
+        let mut wing_breakdown: Vec<WingBreakdown> = self
+            .list_wings()?
+            .into_iter()
+            .map(|w| WingBreakdown {
+                memories_count: *wing_mem_counts.get(&w.slug).unwrap_or(&0),
+                drawers_count: *wing_drw_counts.get(&w.slug).unwrap_or(&0),
+                tokens_saved: *wing_tok_counts.get(&w.slug).unwrap_or(&0),
+                slug: w.slug,
+                name: w.name,
+            })
+            .collect();
+        wing_breakdown.sort_by(|a, b| {
+            (b.memories_count + b.drawers_count)
+                .cmp(&(a.memories_count + a.drawers_count))
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+
+        // Top keywords from active cards
+        let mut kw_freq: HashMap<String, i64> = HashMap::new();
+        let mut stmt_kw = self
+            .conn
+            .prepare("SELECT keywords_json FROM memories WHERE status = 'active' LIMIT 500")?;
+        for row in stmt_kw.query_map([], |r| r.get::<_, String>(0))? {
+            let json_s = row?;
+            if let Ok(kws) = serde_json::from_str::<Vec<String>>(&json_s) {
+                for kw in kws {
+                    let norm = kw.trim().to_ascii_lowercase();
+                    if norm.chars().count() >= 2 {
+                        *kw_freq.entry(norm).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+        let mut top_keywords: Vec<(String, i64)> = kw_freq.into_iter().collect();
+        top_keywords.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        top_keywords.truncate(12);
+
+        // Recent tunnels
+        let mut stmt_tun = self.conn.prepare(
+            "SELECT id, from_memory_id, to_memory_id, relation, note, created_at FROM tunnels ORDER BY created_at DESC LIMIT 10",
+        )?;
+        let recent_tunnels = stmt_tun
+            .query_map([], row_to_tunnel)?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        // Health breakdown
+        let active_reinforced: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memories WHERE status = 'active' AND recall_count > 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let active_fresh = (stats.active_memories_count - active_reinforced).max(0);
+        let health = HealthBreakdown {
+            active_fresh,
+            active_reinforced,
+            superseded: stats.superseded_memories_count,
+            archived: stats.archived_memories_count,
+        };
+
+        Ok(BrainAnalytics {
+            stats,
+            daily_7d,
+            heatmap_42d,
+            hall_breakdown,
+            wing_breakdown,
+            top_keywords,
+            recent_tunnels,
+            health,
         })
     }
 }

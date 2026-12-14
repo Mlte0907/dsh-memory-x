@@ -322,6 +322,7 @@ fn has_revision_cue(text: &str) -> bool {
 }
 
 /// Lightweight zero-API heuristic extractor for high-signal engineering lessons/decisions/cases.
+/// Strictly ignores scratchpad/questioning lines to prevent reasoning noise pollution.
 fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<String>)> {
     let mut results = Vec::new();
     let mut seen_halls: HashMap<&'static str, usize> = HashMap::new();
@@ -332,15 +333,85 @@ fn extract_heuristic_candidates(text: &str) -> Vec<(Hall, String, String, Vec<St
         if !(14..=420).contains(&char_len) {
             continue;
         }
+        if line.ends_with('?') || line.ends_with('？') {
+            continue;
+        }
         let lower = line.to_ascii_lowercase();
+        if [
+            "also check",
+            "wait ",
+            "maybe",
+            "skip;",
+            "let me ",
+            "let's ",
+            "i should ",
+            "hmm",
+            "okay",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p) || lower.contains("maybe. skip;"))
+        {
+            continue;
+        }
 
-        let hall = if contains_any(&lower, &["踩坑", "根因", "避坑", "报错解决", "pitfall", "root cause", "workaround", "gotcha"]) {
+        let hall = if contains_any(
+            &lower,
+            &[
+                "踩坑：",
+                "踩坑:",
+                "避坑：",
+                "避坑:",
+                "根因：",
+                "根因:",
+                "教训：",
+                "教训:",
+                "pitfall:",
+                "root cause:",
+                "workaround:",
+                "gotcha:",
+            ],
+        ) {
             Some(Hall::Pitfalls)
-        } else if contains_any(&lower, &["优秀案例", "最佳实践", "可复用", "golden case", "best practice", "reusable pattern"]) {
+        } else if contains_any(
+            &lower,
+            &[
+                "优秀案例：",
+                "优秀案例:",
+                "最佳实践：",
+                "最佳实践:",
+                "golden case:",
+                "best practice:",
+                "reusable pattern:",
+            ],
+        ) {
             Some(Hall::GoldenCases)
-        } else if contains_any(&lower, &["架构决定", "最终决定", "选型", "定稿", "decided to", "architecture decision", "we chose"]) {
+        } else if contains_any(
+            &lower,
+            &[
+                "架构决定：",
+                "架构决定:",
+                "最终决定：",
+                "最终决定:",
+                "选型：",
+                "选型:",
+                "decision:",
+                "architecture decision:",
+            ],
+        ) {
             Some(Hall::Decisions)
-        } else if contains_any(&lower, &["记住：", "偏好：", "习惯：", "always prefer", "never modify"]) {
+        } else if contains_any(
+            &lower,
+            &[
+                "记住：",
+                "记住:",
+                "偏好：",
+                "偏好:",
+                "习惯：",
+                "习惯:",
+                "always prefer:",
+                "never modify:",
+            ],
+        ) {
             Some(Hall::Profile)
         } else {
             None

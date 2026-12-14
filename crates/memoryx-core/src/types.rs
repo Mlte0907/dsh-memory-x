@@ -341,3 +341,50 @@ pub struct CodeModeResult {
     pub truncated: bool,
     pub elapsed_ms: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DailyActivity {
+    pub date: String,
+    pub new_memories: i64,
+    pub new_drawers: i64,
+    pub tokens_saved: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HallBreakdown {
+    pub hall: String,
+    pub label_zh: String,
+    pub count: i64,
+    pub percent: f64,
+    pub total_recalls: i64,
+    pub avg_strength: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WingBreakdown {
+    pub slug: String,
+    pub name: String,
+    pub memories_count: i64,
+    pub drawers_count: i64,
+    pub tokens_saved: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HealthBreakdown {
+    pub active_fresh: i64,
+    pub active_reinforced: i64,
+    pub superseded: i64,
+    pub archived: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrainAnalytics {
+    pub stats: BrainStats,
+    pub daily_7d: Vec<DailyActivity>,
+    pub heatmap_42d: Vec<DailyActivity>,
+    pub hall_breakdown: Vec<HallBreakdown>,
+    pub wing_breakdown: Vec<WingBreakdown>,
+    pub top_keywords: Vec<(String, i64)>,
+    pub recent_tunnels: Vec<Tunnel>,
+    pub health: HealthBreakdown,
+}

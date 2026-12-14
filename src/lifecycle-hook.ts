@@ -121,10 +121,22 @@ export function installLifecycleHook(
         return
       }
 
+      if (
+        t.includes('reasoning') ||
+        t.includes('thinking') ||
+        t.includes('thought') ||
+        t.includes('tool') ||
+        t.includes('delta') ||
+        t.includes('chunk') ||
+        t.includes('stream')
+      ) {
+        return
+      }
+
       const role =
         event.data?.role ??
         (t.includes('user') ? 'user' : t.includes('assistant') ? 'assistant' : undefined)
-      if (!role) return
+      if (!role || (role !== 'user' && role !== 'assistant')) return
 
       const text = extractTextFromEventData(event.data).trim()
       if (!text) return
