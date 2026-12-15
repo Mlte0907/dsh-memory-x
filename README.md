@@ -6,7 +6,7 @@
 
 ## 直接安装到 DeepSeek Harness (DSH)
 
-### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.10`）
+### 方式一：从 GitHub 直接安装（推荐，测试版 `v0.1.0-beta.11`）
 
 ```bash
 # 桌面端 (desktop profile)
@@ -48,9 +48,9 @@ dsh plugin --profile desktop add link:/run/media/xiaoxin/Data/dsh/dsh-memory-x
 
 ---
 
-## 接入 Antigravity / Claude Code / Cursor（共享同一大脑）
+## 接入 Antigravity / Claude Code / Cursor（共享同一大脑 + 全自动读写）
 
-使用 `~/.memoryx/bin/memoryx-linux-x64`（或本地编译的 `./target/release/memoryx`）生成各宿主带平台来源标识的 MCP 配置：
+使用 `~/.memoryx/bin/memoryx-linux-x64`（或本地编译的 `./target/release/memoryx`）即可一键查看各宿主的 **MCP 工具接入** 与 **生命周期自动写入 Hook（`memoryx hook`）** 配置（开局自动注入 L1 简报 + 每轮结束自动捕获蒸馏并标出来源平台）：
 
 ```bash
 memoryx setup antigravity

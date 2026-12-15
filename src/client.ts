@@ -2321,9 +2321,12 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
           'div',
           { className: 'mx-bento-mid' },
           [
-            ['Antigravity (~/.gemini/config/mcp_config.json)', 'antigravity', setupInfo?.antigravity || '加载中...'],
-            ['Claude Code (CLI 一步接入)', 'claude', setupInfo?.claude_code || '加载中...'],
-            ['Cursor (~/.cursor/mcp.json)', 'cursor', setupInfo?.cursor || '加载中...'],
+            ['Antigravity MCP (~/.gemini/config/mcp_config.json)', 'antigravity', setupInfo?.antigravity || '加载中...'],
+            ['Antigravity 自动写入与注入 (~/.gemini/config/hooks.json)', 'antigravity-hooks', setupInfo?.antigravity_hooks || '加载中...'],
+            ['Claude Code MCP (CLI 一步接入)', 'claude', setupInfo?.claude_code || '加载中...'],
+            ['Claude Code 自动写入与压缩保护 (~/.claude/settings.json)', 'claude-hooks', setupInfo?.claude_code_hooks || '加载中...'],
+            ['Cursor MCP (~/.cursor/mcp.json)', 'cursor', setupInfo?.cursor || '加载中...'],
+            ['Cursor 自动写入 Hook (~/.cursor/hooks.json)', 'cursor-hooks', setupInfo?.cursor_hooks || '加载中...'],
             ['Obsidian Vault 双向链接 Markdown 仓库（可直接用 Obsidian 打开）', 'vault', setupInfo?.vault_dir || '~/.memoryx/vault'],
           ].map(([title, key, content]) =>
             h(

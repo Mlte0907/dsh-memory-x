@@ -303,6 +303,38 @@ export function registerMemoryXApi(
             cursor: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ['mcp', '--host', 'cursor'], env: { MEMORYX_SOURCE_HOST: 'cursor' } } } }, null, 2),
             antigravity: JSON.stringify({ mcpServers: { memoryx: { command: fallbackBin, args: ['mcp', '--host', 'antigravity'], env: { MEMORYX_SOURCE_HOST: 'antigravity' } } } }, null, 2),
             antigravity_config_path: '~/.gemini/config/mcp_config.json',
+            antigravity_hooks: JSON.stringify(
+              {
+                'memoryx-auto-brain': {
+                  enabled: true,
+                  SessionStart: [{ type: 'command', command: `"${fallbackBin}" hook antigravity-start`, timeout: 5 }],
+                  Stop: [{ type: 'command', command: `"${fallbackBin}" hook antigravity-stop`, timeout: 10 }],
+                },
+              },
+              null,
+              2,
+            ),
+            claude_code_hooks: JSON.stringify(
+              {
+                hooks: {
+                  SessionStart: [{ hooks: [{ type: 'command', command: `"${fallbackBin}" hook claude-start` }] }],
+                  Stop: [{ hooks: [{ type: 'command', command: `"${fallbackBin}" hook claude-stop` }] }],
+                  PreCompact: [{ hooks: [{ type: 'command', command: `"${fallbackBin}" hook claude-pre-compact` }] }],
+                },
+              },
+              null,
+              2,
+            ),
+            cursor_hooks: JSON.stringify(
+              {
+                version: 1,
+                hooks: {
+                  stop: [{ command: `"${fallbackBin}" hook cursor-stop` }],
+                },
+              },
+              null,
+              2,
+            ),
           })
         }
         throw err

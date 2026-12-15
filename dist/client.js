@@ -2117,9 +2117,12 @@ function MemoryXPanel(props) {
       "div",
       { className: "mx-bento-mid" },
       [
-        ["Antigravity (~/.gemini/config/mcp_config.json)", "antigravity", setupInfo?.antigravity || "\u52A0\u8F7D\u4E2D..."],
-        ["Claude Code (CLI \u4E00\u6B65\u63A5\u5165)", "claude", setupInfo?.claude_code || "\u52A0\u8F7D\u4E2D..."],
-        ["Cursor (~/.cursor/mcp.json)", "cursor", setupInfo?.cursor || "\u52A0\u8F7D\u4E2D..."],
+        ["Antigravity MCP (~/.gemini/config/mcp_config.json)", "antigravity", setupInfo?.antigravity || "\u52A0\u8F7D\u4E2D..."],
+        ["Antigravity \u81EA\u52A8\u5199\u5165\u4E0E\u6CE8\u5165 (~/.gemini/config/hooks.json)", "antigravity-hooks", setupInfo?.antigravity_hooks || "\u52A0\u8F7D\u4E2D..."],
+        ["Claude Code MCP (CLI \u4E00\u6B65\u63A5\u5165)", "claude", setupInfo?.claude_code || "\u52A0\u8F7D\u4E2D..."],
+        ["Claude Code \u81EA\u52A8\u5199\u5165\u4E0E\u538B\u7F29\u4FDD\u62A4 (~/.claude/settings.json)", "claude-hooks", setupInfo?.claude_code_hooks || "\u52A0\u8F7D\u4E2D..."],
+        ["Cursor MCP (~/.cursor/mcp.json)", "cursor", setupInfo?.cursor || "\u52A0\u8F7D\u4E2D..."],
+        ["Cursor \u81EA\u52A8\u5199\u5165 Hook (~/.cursor/hooks.json)", "cursor-hooks", setupInfo?.cursor_hooks || "\u52A0\u8F7D\u4E2D..."],
         ["Obsidian Vault \u53CC\u5411\u94FE\u63A5 Markdown \u4ED3\u5E93\uFF08\u53EF\u76F4\u63A5\u7528 Obsidian \u6253\u5F00\uFF09", "vault", setupInfo?.vault_dir || "~/.memoryx/vault"]
       ].map(
         ([title, key, content]) => h(

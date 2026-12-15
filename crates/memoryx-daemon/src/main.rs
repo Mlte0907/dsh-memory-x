@@ -1,4 +1,5 @@
 mod daemon;
+mod hook;
 mod mcp;
 mod paths;
 
@@ -104,6 +105,11 @@ enum Commands {
     VaultSync,
     /// Show brain statistics & estimated token savings
     Stats,
+    /// Run automatic SessionStart / Stop memory hook (Antigravity, Claude Code, Cursor)
+    Hook {
+        #[arg(value_enum)]
+        target: hook::HookTarget,
+    },
     /// Print ready-to-paste setup config for DSH, Claude Code, Cursor, or Antigravity
     Setup {
         #[arg(value_enum)]
@@ -231,6 +237,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stats = store.get_stats()?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
         }
+        Commands::Hook { target } => {
+            hook::run_hook(target)?;
+        }
         Commands::Setup { host } => {
             let exe = env::current_exe()
                 .map(|p| p.display().to_string())
@@ -244,8 +253,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("dsh plugin --profile desktop add link:{repo_dir}");
                 }
                 HostTarget::ClaudeCode => {
-                    println!("# Add MemoryX Code-Mode-over-MCP to Claude Code:");
+                    println!("# 1. Add MemoryX Code-Mode-over-MCP to Claude Code:");
                     println!("claude mcp add memoryx -e MEMORYX_SOURCE_HOST=claude-code -- \"{exe}\" mcp --host claude-code --cwd .");
+                    let hooks_json = serde_json::json!({
+                        "hooks": {
+                            "SessionStart": [{ "hooks": [{ "type": "command", "command": format!("\"{exe}\" hook claude-start") }] }],
+                            "Stop": [{ "hooks": [{ "type": "command", "command": format!("\"{exe}\" hook claude-stop") }] }],
+                            "PreCompact": [{ "hooks": [{ "type": "command", "command": format!("\"{exe}\" hook claude-pre-compact") }] }]
+                        }
+                    });
+                    println!("\n# 2. Auto-capture & startup injection hooks (~/.claude/settings.json):\n{}", serde_json::to_string_pretty(&hooks_json)?);
                 }
                 HostTarget::Cursor => {
                     let snippet = serde_json::json!({
@@ -257,7 +274,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     });
-                    println!("# Add to ~/.cursor/mcp.json:\n{}", serde_json::to_string_pretty(&snippet)?);
+                    let hooks_json = serde_json::json!({
+                        "version": 1,
+                        "hooks": {
+                            "stop": [{ "command": format!("\"{exe}\" hook cursor-stop") }]
+                        }
+                    });
+                    println!("# 1. Add to ~/.cursor/mcp.json:\n{}", serde_json::to_string_pretty(&snippet)?);
+                    println!("\n# 2. Add to ~/.cursor/hooks.json (auto-capture turns):\n{}", serde_json::to_string_pretty(&hooks_json)?);
                 }
                 HostTarget::Antigravity => {
                     let snippet = serde_json::json!({
@@ -269,7 +293,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                             }
                         }
                     });
-                    println!("# Add to ~/.gemini/config/mcp_config.json:\n{}", serde_json::to_string_pretty(&snippet)?);
+                    let hooks_json = serde_json::json!({
+                        "memoryx-auto-brain": {
+                            "enabled": true,
+                            "SessionStart": [{ "type": "command", "command": format!("\"{exe}\" hook antigravity-start"), "timeout": 5 }],
+                            "Stop": [{ "type": "command", "command": format!("\"{exe}\" hook antigravity-stop"), "timeout": 10 }]
+                        }
+                    });
+                    println!("# 1. Add to ~/.gemini/config/mcp_config.json:\n{}", serde_json::to_string_pretty(&snippet)?);
+                    println!("\n# 2. Add to ~/.gemini/config/hooks.json (auto-inject L1 + auto-capture turns):\n{}", serde_json::to_string_pretty(&hooks_json)?);
                 }
             }
         }

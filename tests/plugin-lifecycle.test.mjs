@@ -478,6 +478,75 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
     assert.match(lines[2].result.content[0].text, /Never put \{\{double_braces\}\}/)
     assert.match(lines[2].result.content[0].text, /via dsh/)
 
+    // Verify `memoryx hook antigravity-start` & `antigravity-stop` end-to-end
+    const runHookCli = (subcmd, payload) =>
+      new Promise((resolve, reject) => {
+        const p = spawn(binPath, ['hook', subcmd], {
+          env: { ...process.env, MEMORYX_HOME: tmpHome },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        let out = ''
+        p.stdout.on('data', (c) => (out += c.toString('utf8')))
+        p.on('error', reject)
+        p.on('close', (code) => {
+          if (code !== 0) reject(new Error(`hook ${subcmd} exited ${code}`))
+          else resolve(JSON.parse(out.trim()))
+        })
+        p.stdin.write(JSON.stringify(payload))
+        p.stdin.end()
+      })
+
+    const agyStartOut = await runHookCli('antigravity-start', {
+      conversationId: 'agy-conv-1',
+      workspacePaths: [workspaceDir],
+      hookEventName: 'SessionStart',
+    })
+    const injectedPrompt = agyStartOut?.injectSteps?.[0]?.systemMessage?.systemMessage ?? ''
+    assert.ok(injectedPrompt.includes('Antigravity MCP attribution check'))
+    assert.ok(injectedPrompt.includes('via antigravity'))
+
+    const agyTx = path.join(workspaceDir, 'agy-transcript.jsonl')
+    writeFileSync(
+      agyTx,
+      [
+        JSON.stringify({
+          step_index: 1,
+          source: 'USER_EXPLICIT',
+          type: 'USER_INPUT',
+          content: '<USER_REQUEST>\n解决 Antigravity Hooks 自动写入记忆的问题\n</USER_REQUEST>',
+        }),
+        JSON.stringify({
+          step_index: 2,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          thinking: 'Also check secret thought? Should never leak.',
+          content: '架构决定：Antigravity 接入 `memoryx hook antigravity-start` 与 `antigravity-stop`，全自动双向同步记忆并标出来源 `antigravity`。',
+        }),
+      ].join('\n') + '\n',
+    )
+    const agyStopOut = await runHookCli('antigravity-stop', {
+      conversationId: 'agy-conv-1',
+      workspacePaths: [workspaceDir],
+      transcriptPath: agyTx,
+      terminationReason: 'NO_TOOL_CALL',
+      continuationActive: false,
+      hookEventName: 'Stop',
+    })
+    assert.deepEqual(agyStopOut, {})
+
+    const afterAgyMem = await callRoute(
+      'GET',
+      `/api/memoryx/memories?wing=${encodeURIComponent(statusJson.wings[1].slug)}`,
+    )
+    assert.ok(
+      afterAgyMem.items.some(
+        (m) =>
+          m.source_host === 'antigravity' &&
+          String(m.summary).includes('antigravity-stop'),
+      ),
+      'expected antigravity-stop hook to auto-distill a card with source_host=antigravity',
+    )
+
     await host.emit('session/disposed', {
       id: 'sess-e2e-1',
       header: { id: 'sess-e2e-1', cwd: workspaceDir },

@@ -351,6 +351,26 @@ async fn get_setup(State(st): State<DaemonState>) -> impl IntoResponse {
             }
         })
     };
+    let antigravity_hooks = serde_json::json!({
+        "memoryx-auto-brain": {
+            "enabled": true,
+            "SessionStart": [{ "type": "command", "command": format!("\"{exe}\" hook antigravity-start"), "timeout": 5 }],
+            "Stop": [{ "type": "command", "command": format!("\"{exe}\" hook antigravity-stop"), "timeout": 10 }]
+        }
+    });
+    let claude_code_hooks = serde_json::json!({
+        "hooks": {
+            "SessionStart": [{ "hooks": [{ "type": "command", "command": format!("\"{exe}\" hook claude-start") }] }],
+            "Stop": [{ "hooks": [{ "type": "command", "command": format!("\"{exe}\" hook claude-stop") }] }],
+            "PreCompact": [{ "hooks": [{ "type": "command", "command": format!("\"{exe}\" hook claude-pre-compact") }] }]
+        }
+    });
+    let cursor_hooks = serde_json::json!({
+        "version": 1,
+        "hooks": {
+            "stop": [{ "command": format!("\"{exe}\" hook cursor-stop") }]
+        }
+    });
     Json(serde_json::json!({
         "ok": true,
         "binary_path": exe,
@@ -359,6 +379,9 @@ async fn get_setup(State(st): State<DaemonState>) -> impl IntoResponse {
         "claude_code": format!("claude mcp add memoryx -e MEMORYX_SOURCE_HOST=claude-code -- \"{exe}\" mcp --host claude-code --cwd ."),
         "cursor": serde_json::to_string_pretty(&make_cfg("cursor")).unwrap_or_default(),
         "antigravity": serde_json::to_string_pretty(&make_cfg("antigravity")).unwrap_or_default(),
+        "antigravity_hooks": serde_json::to_string_pretty(&antigravity_hooks).unwrap_or_default(),
+        "claude_code_hooks": serde_json::to_string_pretty(&claude_code_hooks).unwrap_or_default(),
+        "cursor_hooks": serde_json::to_string_pretty(&cursor_hooks).unwrap_or_default(),
     }))
 }
 
