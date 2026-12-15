@@ -848,7 +848,11 @@ function extractTextFromEventData(data) {
 }
 function isSyntheticSystemText(text) {
   const trimmed = text.trim();
-  return trimmed.startsWith("<system-reminder>") || trimmed.startsWith("The user changed the approval policy");
+  return trimmed.startsWith("<system-reminder>") || trimmed.startsWith("The user changed the approval policy") || trimmed.startsWith("TeamsX message from member ") || trimmed.startsWith("[TeamsX]");
+}
+function isSubagentSession(session) {
+  const parent = session?.header?.parentSession;
+  return typeof parent === "string" && parent.trim().length > 0;
 }
 function installLifecycleHook(ctx, client, recallCtrl, config, logger) {
   const buffers = /* @__PURE__ */ new Map();
@@ -890,6 +894,7 @@ function installLifecycleHook(ctx, client, recallCtrl, config, logger) {
   ctx.on(
     "session/event",
     (session, event) => {
+      if ((config.ignoreSubagentSessions ?? true) && isSubagentSession(session)) return;
       const sid = String(session?.id ?? session?.header?.id ?? "");
       if (!sid || !event?.type) return;
       const cwd = session?.header?.cwd;
@@ -941,12 +946,17 @@ function installLifecycleHook(ctx, client, recallCtrl, config, logger) {
   );
   ctx.on("agent/turn-stopping", (payload) => {
     const session = payload?.agent?.session;
+    if ((config.ignoreSubagentSessions ?? true) && isSubagentSession(session)) return;
     const sid = String(session?.id ?? session?.header?.id ?? "");
     if (!sid) return;
     flushTurn(sid, config.autoDistill ?? true);
   });
   ctx.on("session/disposed", (session) => {
     const sid = String(session?.id ?? session?.header?.id ?? "");
+    if ((config.ignoreSubagentSessions ?? true) && isSubagentSession(session)) {
+      if (sid) buffers.delete(sid);
+      return;
+    }
     if (!sid) return;
     flushTurn(sid, config.autoDistill ?? true);
     buffers.delete(sid);
@@ -965,6 +975,10 @@ function installLifecycleHook(ctx, client, recallCtrl, config, logger) {
 }
 
 // src/recall-hook.ts
+function isSubagentSession2(session) {
+  const parent = session?.header?.parentSession;
+  return typeof parent === "string" && parent.trim().length > 0;
+}
 var SECTION_NAME = "memoryx:brain";
 var VARIABLE_NAME = "memoryx_brief";
 var SECTION_ORDER = 9750;
@@ -1042,6 +1056,7 @@ function installRecallHook(ctx, client, config, logger) {
     const agent = maybe && "agent" in maybe ? maybe.agent : maybe;
     const session = agent?.session;
     if (!agent?.ctx || !session) return;
+    if ((config.ignoreSubagentSessions ?? true) && isSubagentSession2(session)) return;
     if (wiredAgents.has(agent)) return;
     wiredAgents.add(agent);
     const sessionId = String(session.id ?? session.header?.id ?? "");
@@ -1195,6 +1210,10 @@ function resolveExecCwd(exec) {
 function resolveSessionId(exec) {
   return exec?.session?.id ?? exec?.agent?.session?.id;
 }
+function isSubagentExec(exec) {
+  const parent = exec?.session?.header?.parentSession ?? exec?.agent?.session?.header?.parentSession;
+  return typeof parent === "string" && parent.trim().length > 0;
+}
 function buildMemoryTools(client, config) {
   const recallTool = {
     name: "memory_recall",
@@ -1334,7 +1353,7 @@ ${CODE_MODE_DTS_COMPACT}`,
     },
     async execute(args, exec) {
       const a = args ?? {};
-      const allowWrite = (config.codeModeAllowWrite ?? true) && a.allow_write === true;
+      const allowWrite = (config.codeModeAllowWrite ?? true) && a.allow_write === true && !((config.ignoreSubagentSessions ?? true) && isSubagentExec(exec));
       return client.runCode({
         script: String(a.script ?? ""),
         wing_slug: typeof a.wing === "string" ? a.wing : void 0,
@@ -1371,7 +1390,8 @@ var Config = z.object({
   codeModeAllowWrite: z.boolean().description("Allow memory_code tool to write memories when allow_write=true.").default(true),
   memoryxHome: z.string().description("Optional override for MemoryX data directory (default ~/.memoryx).").default(""),
   autoDownloadBinary: z.boolean().description("Auto-download prebuilt memoryx binary from GitHub Releases if missing locally.").default(true),
-  releaseRepo: z.string().description("GitHub repository hosting MemoryX release assets.").default("Mlte0907/dsh-memory-x")
+  releaseRepo: z.string().description("GitHub repository hosting MemoryX release assets.").default("Mlte0907/dsh-memory-x"),
+  ignoreSubagentSessions: z.boolean().description("Skip automatic turn capture, auto-distill, and ambient recall for child/subagent sessions (e.g. TeamsX workers) to prevent memory pollution.").default(true)
 });
 function apply(ctx, rawConfig = {}) {
   const logger = getLogger(ctx);

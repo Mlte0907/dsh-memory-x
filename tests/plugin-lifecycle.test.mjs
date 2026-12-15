@@ -489,6 +489,149 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
   }
 })
 
+test('subagent sessions suppress brief injection, turn capture, auto-distill, and memory_code writes by default', async (t) => {
+  const binPath = resolveMemoryxBinary({})
+  if (!existsSync(binPath)) {
+    t.skip(`memoryx binary not built yet at ${binPath}`)
+    return
+  }
+
+  const tmpHome = mkdtempSync(path.join(os.tmpdir(), 'memoryx-subagent-'))
+  const workspaceDir = mkdtempSync(path.join(os.tmpdir(), 'memoryx-subws-'))
+  const port = await getFreePort()
+  const host = createMockCordisHost(inject)
+
+  try {
+    apply(host.rootCtx, {
+      binaryPath: binPath,
+      port,
+      autoStartDaemon: true,
+      firstAssemblyBudgetMs: 1500,
+      autoDistill: true,
+      reinjectAfterCompact: true,
+      codeModeAllowWrite: true,
+      memoryxHome: tmpHome,
+    })
+
+    // Seed one project pitfall from parent session so brief/recall are non-empty.
+    const writeTool = host.registeredTools.get('memory_write')
+    await writeTool.execute(
+      {
+        hall: 'pitfalls',
+        title: 'Parent decision for baseline',
+        summary: 'Parent summary that subagents should not re-inject automatically.',
+      },
+      { cwd: workspaceDir, session: { id: 'parent-sess-1', header: { cwd: workspaceDir } } },
+    )
+
+    // Trigger agent/created for a child/subagent session (has parentSession)
+    const childCtx = host.makeAgentCtx()
+    await host.emit('agent/created', {
+      agent: {
+        session: {
+          id: 'child-sub-1',
+          header: { id: 'child-sub-1', cwd: workspaceDir, parentSession: 'parent-sess-1' },
+        },
+        ctx: childCtx,
+      },
+    })
+
+    const subAssembly = { variables: {}, sections: [], contexts: [] }
+    const out = await host.waterfall('system-prompt/assemble', subAssembly, {})
+    assert.equal(out.variables[VARIABLE_NAME], undefined)
+    assert.equal(out.sections.find((s) => s.name === SECTION_NAME), undefined)
+
+    // Subagent turn messages containing auto-distill marker must NOT be captured
+    await host.emit(
+      'session/event',
+      { id: 'child-sub-1', header: { id: 'child-sub-1', cwd: workspaceDir, parentSession: 'parent-sess-1' } },
+      {
+        type: 'user/message',
+        data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: 'Work on SUBAGENT_NOISE_MARKER_991' }] },
+      },
+    )
+    await host.emit(
+      'session/event',
+      { id: 'child-sub-1', header: { id: 'child-sub-1', cwd: workspaceDir, parentSession: 'parent-sess-1' } },
+      {
+        type: 'assistant/message',
+        data: { message: { role: 'assistant', content: [{ type: 'text', text: '踩坑：SUBAGENT_NOISE_MARKER_991 不应该落入长期记忆。' }] } },
+      },
+    )
+    await host.emit('agent/turn-stopping', {
+      agent: { session: { id: 'child-sub-1', header: { id: 'child-sub-1', cwd: workspaceDir, parentSession: 'parent-sess-1' } } },
+    })
+    await new Promise((r) => setTimeout(r, 250))
+
+    const recallTool = host.registeredTools.get('memory_recall')
+    const noiseRecall = await recallTool.execute(
+      { query: 'SUBAGENT_NOISE_MARKER_991', limit: 5 },
+      { cwd: workspaceDir, session: { id: 'parent-sess-1', header: { cwd: workspaceDir } } },
+    )
+    assert.equal(
+      noiseRecall.hits.some((h) => JSON.stringify(h).includes('SUBAGENT_NOISE_MARKER_991')),
+      false,
+      `expected SUBAGENT_NOISE_MARKER_991 not to be captured, got: ${JSON.stringify(noiseRecall.hits)}`,
+    )
+
+    // Subagent calling memory_code with allow_write: true is downgraded to read-only
+    const codeTool = host.registeredTools.get('memory_code')
+    let codeBlocked = false
+    try {
+      const res = await codeTool.execute(
+        {
+          allow_write: true,
+          script: 'return mem.save({ hall: "pitfalls", title: "SUBAGENT_CODE_WRITE_BLOCKED", summary: "must fail" });',
+        },
+        { cwd: workspaceDir, session: { id: 'child-sub-1', header: { cwd: workspaceDir, parentSession: 'parent-sess-1' } } },
+      )
+      codeBlocked = res?.ok !== true
+    } catch {
+      codeBlocked = true
+    }
+    assert.equal(codeBlocked, true, 'subagent memory_code write should be blocked')
+    const afterCodeRecall = await recallTool.execute(
+      { query: 'SUBAGENT_CODE_WRITE_BLOCKED', limit: 5 },
+      { cwd: workspaceDir, session: { id: 'parent-sess-1', header: { cwd: workspaceDir } } },
+    )
+    assert.equal(
+      afterCodeRecall.hits.some((h) => JSON.stringify(h).includes('SUBAGENT_CODE_WRITE_BLOCKED')),
+      false,
+      `expected SUBAGENT_CODE_WRITE_BLOCKED not to be saved, got: ${JSON.stringify(afterCodeRecall.hits)}`,
+    )
+
+    // Verify opt-out (`ignoreSubagentSessions: false`) still allows child injection
+    const hostOptOut = createMockCordisHost(inject)
+    try {
+      apply(hostOptOut.rootCtx, {
+        binaryPath: binPath,
+        port,
+        autoStartDaemon: false,
+        firstAssemblyBudgetMs: 1500,
+        ignoreSubagentSessions: false,
+        memoryxHome: tmpHome,
+      })
+      await hostOptOut.emit('agent/created', {
+        agent: {
+          session: {
+            id: 'child-sub-optout',
+            header: { id: 'child-sub-optout', cwd: workspaceDir, parentSession: 'parent-sess-1' },
+          },
+          ctx: hostOptOut.makeAgentCtx(),
+        },
+      })
+      const optOutOut = await hostOptOut.waterfall('system-prompt/assemble', { variables: {}, sections: [], contexts: [] }, {})
+      assert.ok(optOutOut.sections.find((s) => s.name === SECTION_NAME))
+    } finally {
+      await hostOptOut.disposeAll()
+    }
+  } finally {
+    await host.disposeAll()
+    rmSync(tmpHome, { recursive: true, force: true })
+    rmSync(workspaceDir, { recursive: true, force: true })
+  }
+})
+
 test('findExistingMemoryxBinary prefers versioned asset over legacy unversioned asset', () => {
   const fakeHome = mkdtempSync(path.join(os.tmpdir(), 'memoryx-bin-test-'))
   try {

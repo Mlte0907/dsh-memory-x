@@ -54,6 +54,10 @@ export const Config = z.object({
     .string()
     .description('GitHub repository hosting MemoryX release assets.')
     .default('Mlte0907/dsh-memory-x'),
+  ignoreSubagentSessions: z
+    .boolean()
+    .description('Skip automatic turn capture, auto-distill, and ambient recall for child/subagent sessions (e.g. TeamsX workers) to prevent memory pollution.')
+    .default(true),
 })
 
 export function apply(ctx: CordisContext, rawConfig: MemoryXConfig = {}): void {

@@ -20,6 +20,11 @@ function resolveSessionId(exec: ToolRunContext): string | undefined {
   return exec?.session?.id ?? exec?.agent?.session?.id
 }
 
+function isSubagentExec(exec: ToolRunContext): boolean {
+  const parent = exec?.session?.header?.parentSession ?? exec?.agent?.session?.header?.parentSession
+  return typeof parent === 'string' && parent.trim().length > 0
+}
+
 export function buildMemoryTools(client: MemoryXClient, config: MemoryXConfig): ToolDefinition[] {
   const recallTool: ToolDefinition = {
     name: 'memory_recall',
@@ -178,7 +183,9 @@ export function buildMemoryTools(client: MemoryXClient, config: MemoryXConfig): 
     async execute(args, exec) {
       const a = (args ?? {}) as Record<string, unknown>
       const allowWrite =
-        (config.codeModeAllowWrite ?? true) && a.allow_write === true
+        (config.codeModeAllowWrite ?? true) &&
+        a.allow_write === true &&
+        !((config.ignoreSubagentSessions ?? true) && isSubagentExec(exec))
       return client.runCode({
         script: String(a.script ?? ''),
         wing_slug: typeof a.wing === 'string' ? a.wing : undefined,

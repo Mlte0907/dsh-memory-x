@@ -19,6 +19,8 @@ export interface MemoryXConfig {
   autoDownloadBinary?: boolean
   /** GitHub repository slug (`owner/repo`) hosting MemoryX release binaries. Default `Mlte0907/dsh-memory-x`. */
   releaseRepo?: string
+  /** Skip automatic capture, auto-distill, and ambient recall for child/subagent sessions. Default true. */
+  ignoreSubagentSessions?: boolean
 }
 
 export interface LoggerLike {
@@ -40,8 +42,8 @@ export interface SystemPromptService {
 
 export interface ToolRunContext {
   cwd?: string
-  session?: { id?: string; header?: { cwd?: string } }
-  agent?: { session?: { id?: string; header?: { cwd?: string } } }
+  session?: { id?: string; header?: { cwd?: string; parentSession?: string } }
+  agent?: { session?: { id?: string; header?: { cwd?: string; parentSession?: string } } }
 }
 
 export interface ToolDefinition {
@@ -61,7 +63,7 @@ export interface ToolsService {
 
 export interface SessionLike {
   id?: string
-  header?: { id?: string; cwd?: string }
+  header?: { id?: string; cwd?: string; parentSession?: string }
 }
 
 export interface AgentLike {

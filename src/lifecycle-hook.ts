@@ -50,8 +50,15 @@ function isSyntheticSystemText(text: string): boolean {
   const trimmed = text.trim()
   return (
     trimmed.startsWith('<system-reminder>') ||
-    trimmed.startsWith('The user changed the approval policy')
+    trimmed.startsWith('The user changed the approval policy') ||
+    trimmed.startsWith('TeamsX message from member ') ||
+    trimmed.startsWith('[TeamsX]')
   )
+}
+
+function isSubagentSession(session?: SessionLike): boolean {
+  const parent = session?.header?.parentSession
+  return typeof parent === 'string' && parent.trim().length > 0
 }
 
 export function installLifecycleHook(
@@ -119,6 +126,7 @@ export function installLifecycleHook(
         }
       },
     ) => {
+      if ((config.ignoreSubagentSessions ?? true) && isSubagentSession(session)) return
       const sid = String(session?.id ?? session?.header?.id ?? '')
       if (!sid || !event?.type) return
       const cwd = session?.header?.cwd
@@ -196,6 +204,7 @@ export function installLifecycleHook(
 
   ctx.on('agent/turn-stopping', (payload: { agent?: { session?: SessionLike } }) => {
     const session = payload?.agent?.session
+    if ((config.ignoreSubagentSessions ?? true) && isSubagentSession(session)) return
     const sid = String(session?.id ?? session?.header?.id ?? '')
     if (!sid) return
     flushTurn(sid, config.autoDistill ?? true)
@@ -203,6 +212,10 @@ export function installLifecycleHook(
 
   ctx.on('session/disposed', (session: SessionLike) => {
     const sid = String(session?.id ?? session?.header?.id ?? '')
+    if ((config.ignoreSubagentSessions ?? true) && isSubagentSession(session)) {
+      if (sid) buffers.delete(sid)
+      return
+    }
     if (!sid) return
     flushTurn(sid, config.autoDistill ?? true)
     buffers.delete(sid)

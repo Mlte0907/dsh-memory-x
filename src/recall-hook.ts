@@ -4,8 +4,14 @@ import type {
   CordisContext,
   LoggerLike,
   MemoryXConfig,
+  SessionLike,
   SystemPromptAssembly,
 } from './types.js'
+
+function isSubagentSession(session?: SessionLike): boolean {
+  const parent = session?.header?.parentSession
+  return typeof parent === 'string' && parent.trim().length > 0
+}
 
 export const SECTION_NAME = 'memoryx:brain'
 export const VARIABLE_NAME = 'memoryx_brief'
@@ -120,6 +126,7 @@ export function installRecallHook(
     const agent = (maybe && 'agent' in maybe ? maybe.agent : maybe) as AgentLike | undefined
     const session = agent?.session
     if (!agent?.ctx || !session) return
+    if ((config.ignoreSubagentSessions ?? true) && isSubagentSession(session)) return
     if (wiredAgents.has(agent)) return
     wiredAgents.add(agent)
 
