@@ -22,6 +22,10 @@ jobs:
             target: aarch64-apple-darwin
             asset: memoryx-darwin-arm64
             bin: target/release/memoryx
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: memoryx-darwin-x64
+            bin: target/release/memoryx
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             asset: memoryx-win32-x64.exe

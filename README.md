@@ -20,6 +20,19 @@ dsh plugin --profile web add github:Mlte0907/dsh-memory-x
 
 > 若网络环境不方便自动下载，也可从 Release 页面手动下载 `memoryx-linux-x64`（或其他平台包）放到 `~/.memoryx/bin/` 并 `chmod +x`。
 
+### 支持的平台
+
+插件会自动下载当前平台对应的预编译二进制。请确认 Release 中存在以下资产：
+
+| 平台 | 架构 | Release 资产 |
+|---|---|---|
+| macOS | Apple Silicon（arm64） | `memoryx-darwin-arm64` |
+| macOS | Intel（x64） | `memoryx-darwin-x64` |
+| Linux | x64（glibc） | `memoryx-linux-x64` |
+| Windows | x64 | `memoryx-win32-x64.exe` |
+
+其他平台/架构（例如 Linux arm64、Windows arm64）目前没有预编译包；如果 Release 缺少对应资产，插件会下载失败并显示 `MemoryX daemon is not running yet`。Linux 包面向 glibc 系统，Alpine 等 musl 系统暂不适用。
+
 ### 方式二：本地源码直连开发
 
 ```bash
