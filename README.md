@@ -39,7 +39,7 @@ dsh plugin --profile web add github:Mlte0907/dsh-memory-x
 cargo build --release
 npm install --no-bin-links --legacy-peer-deps
 npm run build
-dsh plugin --profile desktop add link:/run/media/xiaoxin/Data/dsh/dsh-memory-x
+dsh plugin --profile desktop add link:/path/to/dsh-memory-x  # 替换为本机仓库的绝对路径
 ```
 
 ---
@@ -110,4 +110,4 @@ memoryx stats
 - `~/.memoryx/vault/`：自动同步的 Markdown 知识库（可用 Obsidian 打开或 Git 同步）
 - `~/.memoryx/daemon.json`：运行中的守护进程端口与状态描述
 
-详细架构见 [ARCHITECTURE.md](file:///run/media/xiaoxin/Data/dsh/dsh-memory-x/ARCHITECTURE.md)。
+详细架构见 [ARCHITECTURE.md](ARCHITECTURE.md)。
