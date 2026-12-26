@@ -80,6 +80,6 @@ jobs:
       - name: Upgrade npm for Trusted Publishing (OIDC)
         run: npm install -g npm@latest && npm --version
       - name: Install, typecheck, and build
-        run: npm ci && npm run typecheck && npm run build
+        run: npm ci --legacy-peer-deps && npm run typecheck && npm run build
       - name: Publish to npm via OIDC Trusted Publishing
         run: npm publish --provenance --access public --tag latest
