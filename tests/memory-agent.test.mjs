@@ -124,15 +124,20 @@ test('MemoryAgentController discovers DSH llm catalog, runs sleep cycle, and fal
     assert.equal(fallback.ok, true)
     assert.equal(fallback.saved, 0)
 
-    // Verify /api/memoryx/agent/config and /api/memoryx/lint routes register cleanly
+    // Verify /api/memoryx/agent/config is registered ONCE with both GET and POST
     const routes = new Map()
+    const registrations = []
     const connCtx = {
       ...mockCtx,
       get(name) {
         if (name === 'connection') {
           return {
             fetch: {
-              register(r) { routes.set(r.path, r); return () => {} },
+              register(r) {
+                registrations.push(r.path)
+                routes.set(r.path, r)
+                return () => {}
+              },
             },
           }
         }
@@ -141,8 +146,28 @@ test('MemoryAgentController discovers DSH llm catalog, runs sleep cycle, and fal
     }
     registerMemoryXApi(connCtx, mockClient, mockCtx.logger, ctrl)
     assert.ok(routes.has('/api/memoryx/agent/config'))
+    assert.equal(registrations.filter((p) => p === '/api/memoryx/agent/config').length, 1)
+    assert.deepEqual(routes.get('/api/memoryx/agent/config').methods, ['GET', 'POST'])
     assert.ok(routes.has('/api/memoryx/agent/run'))
     assert.ok(routes.has('/api/memoryx/lint'))
+
+    const cfgGetResp = await routes
+      .get('/api/memoryx/agent/config')
+      .fetch(new Request('http://localhost/api/memoryx/agent/config', { method: 'GET' }))
+    const cfgGetJson = await cfgGetResp.json()
+    assert.equal(cfgGetJson.ok, true)
+    assert.equal(cfgGetJson.config.model, 'free-flash')
+
+    const cfgPostResp = await routes.get('/api/memoryx/agent/config').fetch(
+      new Request('http://localhost/api/memoryx/agent/config', {
+        method: 'POST',
+        body: JSON.stringify({ dailyBudgetEnabled: true, dailyTokenBudget: 50000 }),
+      }),
+    )
+    const cfgPostJson = await cfgPostResp.json()
+    assert.equal(cfgPostJson.ok, true)
+    assert.equal(cfgPostJson.config.dailyBudgetEnabled, true)
+    assert.equal(cfgPostJson.config.dailyTokenBudget, 50000)
 
     const lintResp = await routes.get('/api/memoryx/lint').fetch(new Request('http://localhost/api/memoryx/lint'))
     const lintJson = await lintResp.json()

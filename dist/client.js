@@ -434,9 +434,21 @@ async function fetchJson(url, init) {
       ...init?.headers ?? {}
     }
   });
-  const data = await res.json();
+  const text = await res.text();
+  let data = null;
+  if (text.trim().length > 0) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+  }
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`);
+    const fallbackMsg = text.trim() || res.statusText || `HTTP ${res.status}`;
+    throw new Error(data?.error || `HTTP ${res.status}: ${fallbackMsg}`);
+  }
+  if (data === null) {
+    throw new Error(`Invalid JSON response from ${url}`);
   }
   return data;
 }

@@ -422,9 +422,21 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   })
-  const data = (await res.json()) as T & { ok?: boolean; error?: string }
+  const text = await res.text()
+  let data: (T & { ok?: boolean; error?: string }) | null = null
+  if (text.trim().length > 0) {
+    try {
+      data = JSON.parse(text) as T & { ok?: boolean; error?: string }
+    } catch {
+      data = null
+    }
+  }
   if (!res.ok) {
-    throw new Error(data?.error || `HTTP ${res.status}`)
+    const fallbackMsg = text.trim() || res.statusText || `HTTP ${res.status}`
+    throw new Error(data?.error || `HTTP ${res.status}: ${fallbackMsg}`)
+  }
+  if (data === null) {
+    throw new Error(`Invalid JSON response from ${url}`)
   }
   return data
 }

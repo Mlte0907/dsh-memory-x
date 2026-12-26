@@ -219,9 +219,9 @@ export class MemoryXClient {
         const pid = typeof body?.pid === 'number' ? body.pid : undefined
         this.baseUrl = url
 
-        // Check whether the running daemon supports current analytics endpoints.
+        // Check whether the running daemon supports current lint/agent endpoints.
         try {
-          const cap = await fetch(`${url}/api/analytics`, {
+          const cap = await fetch(`${url}/api/lint`, {
             signal: AbortSignal.timeout(timeoutMs),
           })
           if (cap.status === 404) {

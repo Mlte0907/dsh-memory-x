@@ -431,33 +431,27 @@ export function registerMemoryXApi(
       return jsonResponse({ ok: Boolean(report), report })
     })
 
-    addRoute('/agent/config', ['GET'], async () => {
+    addRoute('/agent/config', ['GET', 'POST'], async (request) => {
       if (!agentCtrl) {
         return jsonResponse({ ok: false, error: 'Memory agent controller unavailable' }, 503)
       }
-      const status = await agentCtrl.getStatus()
-      return jsonResponse({ ok: true, ...status })
-    })
-
-    addRoute('/agent/config', ['POST'], async (request) => {
-      if (!agentCtrl) {
-        return jsonResponse({ ok: false, error: 'Memory agent controller unavailable' }, 503)
-      }
-      const body = await parseJsonBody(request)
-      const patch: Record<string, unknown> = {}
-      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled
-      if (typeof body.provider === 'string') patch.provider = body.provider
-      if (typeof body.model === 'string') patch.model = body.model
-      if (typeof body.dailyBudgetEnabled === 'boolean') patch.dailyBudgetEnabled = body.dailyBudgetEnabled
-      if (body.dailyTokenBudget !== undefined) {
-        const n = Number(body.dailyTokenBudget)
-        if (!Number.isFinite(n) || n < 0) {
-          return jsonResponse({ ok: false, error: 'dailyTokenBudget must be a non-negative number' }, 400)
+      if (request.method.toUpperCase() === 'POST') {
+        const body = await parseJsonBody(request)
+        const patch: Record<string, unknown> = {}
+        if (typeof body.enabled === 'boolean') patch.enabled = body.enabled
+        if (typeof body.provider === 'string') patch.provider = body.provider
+        if (typeof body.model === 'string') patch.model = body.model
+        if (typeof body.dailyBudgetEnabled === 'boolean') patch.dailyBudgetEnabled = body.dailyBudgetEnabled
+        if (body.dailyTokenBudget !== undefined) {
+          const n = Number(body.dailyTokenBudget)
+          if (!Number.isFinite(n) || n < 0) {
+            return jsonResponse({ ok: false, error: 'dailyTokenBudget must be a non-negative number' }, 400)
+          }
+          patch.dailyTokenBudget = Math.floor(n)
         }
-        patch.dailyTokenBudget = Math.floor(n)
+        if (typeof body.autoIngest === 'boolean') patch.autoIngest = body.autoIngest
+        agentCtrl.updateConfig(patch)
       }
-      if (typeof body.autoIngest === 'boolean') patch.autoIngest = body.autoIngest
-      agentCtrl.updateConfig(patch)
       const status = await agentCtrl.getStatus()
       return jsonResponse({ ok: true, ...status })
     })
