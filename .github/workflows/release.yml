@@ -65,3 +65,21 @@ jobs:
         with:
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: artifacts/*
+
+  publish-npm:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Upgrade npm for Trusted Publishing (OIDC)
+        run: npm install -g npm@latest && npm --version
+      - name: Install, typecheck, and build
+        run: npm ci && npm run typecheck && npm run build
+      - name: Publish to npm via OIDC Trusted Publishing
+        run: npm publish --provenance --access public --tag latest
