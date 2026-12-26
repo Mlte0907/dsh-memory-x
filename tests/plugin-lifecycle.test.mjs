@@ -10,6 +10,7 @@ import {
   findExistingMemoryxBinary,
   findVersionedOrLocalBinary,
   inject,
+  isSubagentHeader,
   platformAssetName,
   SECTION_NAME,
   SECTION_TEXT,
@@ -308,8 +309,44 @@ test('DSH Cordis plugin lifecycle + live Rust daemon + MCP stdio end-to-end', as
     await host.emit(
       'session/event',
       { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
+      {
+        type: 'compaction/summary',
+        data: {
+          compactionId: 'cmp-1',
+          summary: [
+            { type: 'text', text: 'Checkpoint 0.4 ContentBlock summary' },
+            { type: 'reasoning', text: 'should be skipped' },
+            { type: 'output_text', text: 'second visible line' },
+          ],
+        },
+      },
+    )
+    await host.emit(
+      'session/event',
+      { id: 'sess-e2e-1', header: { id: 'sess-e2e-1', cwd: workspaceDir } },
       { type: 'compaction/end', data: {} },
     )
+
+    // DSH 0.4 compaction/summary ContentBlock[] must produce a checkpoint Drawer
+    // (daemon.rs post_compact_start appends one only when summary_text is non-empty).
+    // Confirm the daemon's own /api/compact/start endpoint persists the extracted text
+    // as a checkpoint drawer (drawer_ids non-empty); the plugin event path above
+    // exercises the same compactStart call with the extracted summary_text.
+    {
+      const res = await fetch(`http://127.0.0.1:${port}/api/compact/start`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          session_id: 'sess-e2e-1',
+          cwd: workspaceDir,
+          summary_text: 'Checkpoint 0.4 ContentBlock summary\nsecond visible line',
+        }),
+      })
+      assert.equal(res.status, 200, 'compact/start must succeed')
+      const payload = await res.json()
+      assert.ok(Array.isArray(payload.drawer_ids) && payload.drawer_ids.length > 0,
+        `expected checkpoint drawer id from /api/compact/start, got: ${JSON.stringify(payload)}`)
+    }
 
     // Wait for async snapshot refresh and verify next prompt assembly recovers working memory
     let assemblyAfterCompact = { variables: {}, sections: [], contexts: [] }
@@ -791,4 +828,13 @@ test('dist/client.js loads in DSH __ModuleLoader__ and registers sidebar + conve
   } finally {
     globalThis.window = origWindow
   }
+})
+
+test('DSH 0.4 subagent classification uses origin/delegationDepth, not parentSession alone', () => {
+  assert.equal(isSubagentHeader({ parentSession: 's-parent', origin: 'side' }), false, 'side conversation must not be treated as subagent')
+  assert.equal(isSubagentHeader({ parentSession: 's-parent', origin: 'rewind' }), false, 'rewind child must not be treated as subagent')
+  assert.equal(isSubagentHeader({ origin: 'subagent' }), true, 'origin=subagent is a subagent')
+  assert.equal(isSubagentHeader({ delegationDepth: 1 }), true, 'delegationDepth>0 is a subagent')
+  assert.equal(isSubagentHeader({ parentSession: 's-parent' }), true, 'legacy sessions without origin/depth fall back to parentSession')
+  assert.equal(isSubagentHeader({}), false, 'ordinary session is not a subagent')
 })

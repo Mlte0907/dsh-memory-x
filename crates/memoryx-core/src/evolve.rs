@@ -3,11 +3,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::disclosure::truncate_chars;
+use crate::guard::{contains_prompt_injection, sanitize_for_distill};
 use crate::storage::{MemoryStore, DEFAULT_ROOM, GLOBAL_WING};
 use crate::tokenizer::{cosine_similarity, jaccard_tokens, tokenize};
 use crate::types::{
     CaptureResult, CaptureTurnInput, ConsolidationReport, Hall, MemoryCard, MemoryStatus, Result,
-    SaveMemoryInput, TunnelRelation,
+    SaveMemoryInput, SourceRef, TrustTier, TunnelRelation,
 };
 use crate::vault::sync_vault;
 
@@ -57,18 +58,24 @@ impl MemoryStore {
 
         let mut distilled_memory_ids = Vec::new();
         if input.distill.unwrap_or(true) && !combined_for_distill.trim().is_empty() {
-            let mut candidates = extract_heuristic_candidates(&combined_for_distill);
+            let safe_combined = sanitize_for_distill(&combined_for_distill);
+            let mut candidates = extract_heuristic_candidates(&safe_combined);
             if candidates.is_empty() {
                 if let (Some(u), Some(a)) = (
                     input.user_text.as_deref().map(str::trim),
                     input.assistant_text.as_deref().map(str::trim),
                 ) {
-                    if let Some(fallback) = distill_turn_overview(u, a) {
+                    let safe_u = sanitize_for_distill(u);
+                    let safe_a = sanitize_for_distill(a);
+                    if let Some(fallback) = distill_turn_overview(&safe_u, &safe_a) {
                         candidates.push(fallback);
                     }
                 }
             }
             for (hall, title, summary, keywords) in candidates {
+                if contains_prompt_injection(&title) || contains_prompt_injection(&summary) {
+                    continue;
+                }
                 let existing = self.list_memories(Some(&wing_slug), Some(hall), Some(MemoryStatus::Active), 40)?;
                 if let Some(dup) = existing
                     .iter()
@@ -80,6 +87,34 @@ impl MemoryStore {
                         dup.recall_count,
                         &dup.keywords,
                     );
+                    let mut merged_sources = dup.sources.clone();
+                    if let Some(did) = last_drawer_id.as_deref() {
+                        if !merged_sources.iter().any(|s| s.kind == "drawer" && s.ref_id == did) {
+                            merged_sources.push(SourceRef {
+                                kind: "drawer".to_string(),
+                                ref_id: did.to_string(),
+                                label: None,
+                                content_hash: None,
+                            });
+                        }
+                    }
+                    let cross_corroborated = dup.source_host != source_host
+                        || dup.session_id.as_deref() != Some(input.session_id.as_str());
+                    if cross_corroborated {
+                        let _ = self.update_memory_trust_and_sources(
+                            &dup.id,
+                            TrustTier::EvidenceVerified,
+                            Some(Utc::now()),
+                            &merged_sources,
+                        );
+                    } else if merged_sources.len() != dup.sources.len() {
+                        let _ = self.update_memory_trust_and_sources(
+                            &dup.id,
+                            dup.trust_tier,
+                            dup.verified_at,
+                            &merged_sources,
+                        );
+                    }
                     continue;
                 }
 
@@ -106,6 +141,9 @@ impl MemoryStore {
                     confidence: Some(0.76),
                     supersedes_id: None,
                     external_embedding: None,
+                    stale_after: None,
+                    sources: None,
+                    trust_tier: Some(TrustTier::AutoDistilled),
                 })?;
                 distilled_memory_ids.push(saved.id);
             }
@@ -209,6 +247,29 @@ impl MemoryStore {
                                 (keeper.strength + 0.25).min(5.0),
                                 keeper.recall_count + victim.recall_count,
                                 &merged_kw,
+                            );
+                            let mut merged_sources = keeper.sources.clone();
+                            for src in &victim.sources {
+                                if !merged_sources
+                                    .iter()
+                                    .any(|s| s.kind == src.kind && s.ref_id == src.ref_id)
+                                {
+                                    merged_sources.push(src.clone());
+                                }
+                            }
+                            let cross_evidence = keeper.source_host != victim.source_host
+                                || (keeper.session_id.is_some() && keeper.session_id != victim.session_id)
+                                || merged_sources.len() >= 2;
+                            let (new_tier, new_verified) = if cross_evidence {
+                                (TrustTier::EvidenceVerified, Some(Utc::now()))
+                            } else {
+                                (keeper.trust_tier, keeper.verified_at)
+                            };
+                            let _ = self.update_memory_trust_and_sources(
+                                &keeper.id,
+                                new_tier,
+                                new_verified,
+                                &merged_sources,
                             );
                             let _ = self.archive_memory(&victim.id);
                             archived_ids.insert(victim.id.clone());
@@ -317,6 +378,9 @@ impl MemoryStore {
                                     confidence: Some(0.90),
                                     supersedes_id: None,
                                     external_embedding: None,
+                                    stale_after: None,
+                                    sources: Some(merge_sources(&a.sources, &b.sources)),
+                                    trust_tier: Some(TrustTier::EvidenceVerified),
                                 })?;
                                 let _ = self.add_tunnel(&promoted.id, &a.id, relation, Some("promoted source"));
                                 let _ = self.add_tunnel(&promoted.id, &b.id, relation, Some("promoted source"));
@@ -394,6 +458,11 @@ impl MemoryStore {
             report.refreshed_briefs += 1;
         }
 
+        // 4.5 Autonomous self-healing lint (broken/cyclic superseded_by, dangling tunnels, brief budget, expired low-use)
+        if let Ok(lint_rep) = self.lint(wing_slug, vault_dir, true) {
+            report.lint_issues_fixed = lint_rep.issues_fixed;
+        }
+
         // 5. Sync Markdown Vault if path provided
         if let Some(dir) = vault_dir {
             report.vault_files_written = sync_vault(self, dir)?;
@@ -401,6 +470,16 @@ impl MemoryStore {
 
         Ok(report)
     }
+}
+
+fn merge_sources(a: &[SourceRef], b: &[SourceRef]) -> Vec<SourceRef> {
+    let mut out = a.to_vec();
+    for s in b {
+        if !out.iter().any(|x| x.kind == s.kind && x.ref_id == s.ref_id) {
+            out.push(s.clone());
+        }
+    }
+    out
 }
 
 fn has_revision_cue(text: &str) -> bool {

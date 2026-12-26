@@ -101,6 +101,22 @@ enum Commands {
         #[arg(long)]
         wing: Option<String>,
     },
+    /// Audit and optionally self-heal memory links, brief budgets, expired cards, and ghost vault files
+    Lint {
+        #[arg(long)]
+        wing: Option<String>,
+        #[arg(long)]
+        fix: bool,
+    },
+    /// Incrementally ingest repository docs/ADRs (CAS SHA-256) into atlas & decisions
+    Ingest {
+        #[arg(long)]
+        cwd: Option<String>,
+        #[arg(long)]
+        wing: Option<String>,
+        #[arg(long)]
+        force: bool,
+    },
     /// Sync human-readable Obsidian-compatible Markdown Vault
     VaultSync,
     /// Show brain statistics & estimated token savings
@@ -207,6 +223,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 confidence: None,
                 supersedes_id,
                 external_embedding: None,
+                stale_after: None,
+                sources: None,
+                trust_tier: None,
             })?;
             let _ = sync_vault(&store, &paths::vault_dir());
             println!("{}", serde_json::to_string_pretty(&card)?);
@@ -225,6 +244,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Evolve { wing } => {
             let store = MemoryStore::open(paths::db_path())?;
             let rep = store.consolidate(wing.as_deref(), Some(&paths::vault_dir()))?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::Lint { wing, fix } => {
+            let store = MemoryStore::open(paths::db_path())?;
+            let rep = store.lint(wing.as_deref(), Some(&paths::vault_dir()), fix)?;
+            println!("{}", serde_json::to_string_pretty(&rep)?);
+        }
+        Commands::Ingest { cwd, wing, force } => {
+            let store = MemoryStore::open(paths::db_path())?;
+            let target = cwd
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")));
+            let rep = store.ingest_workspace(&target, wing.as_deref(), force)?;
+            if rep.memories_created > 0 {
+                let _ = sync_vault(&store, &paths::vault_dir());
+            }
             println!("{}", serde_json::to_string_pretty(&rep)?);
         }
         Commands::VaultSync => {

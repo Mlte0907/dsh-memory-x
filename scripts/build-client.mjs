@@ -11,9 +11,8 @@ const finalOut = path.join(distDir, 'client.js')
 mkdirSync(distDir, { recursive: true })
 
 execFileSync(
-  process.execPath,
+  path.join(root, 'node_modules', 'esbuild', 'bin', 'esbuild'),
   [
-    path.join(root, 'node_modules', 'esbuild', 'bin', 'esbuild'),
     path.join(root, 'src', 'client.ts'),
     '--bundle',
     '--format=cjs',

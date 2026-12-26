@@ -156,8 +156,22 @@ impl MemoryStore {
             }
         }
 
-        let brief_markdown = out.trim_end().to_string();
-        let est_tokens = estimate_tokens(&brief_markdown);
+        let mut brief_markdown = out.trim_end().to_string();
+        let mut est_tokens = estimate_tokens(&brief_markdown);
+        if est_tokens > 600 {
+            let max_lines = brief_markdown.lines().count().saturating_sub(1);
+            let mut kept_lines: Vec<&str> = brief_markdown.lines().take(max_lines).collect();
+            while !kept_lines.is_empty() {
+                let candidate = format!("{}\n- _(...trimmed to fit 600-token budget; use `memory_recall` for more)_", kept_lines.join("\n"));
+                let t = estimate_tokens(&candidate);
+                if t <= 600 {
+                    brief_markdown = candidate;
+                    est_tokens = t;
+                    break;
+                }
+                kept_lines.pop();
+            }
+        }
         Ok(ProjectBrief {
             wing_slug: wing,
             brief_markdown,
@@ -196,14 +210,9 @@ impl MemoryStore {
         if !drawers.is_empty() {
             writeln!(&mut out, "\n### Latest Session Anchors (L3 Drawer IDs)").ok();
             for d in drawers {
-                writeln!(
-                    &mut out,
-                    "- `{}` ({}): {}",
-                    d.id,
-                    d.role,
-                    truncate_chars(&d.content.replace('\n', " "), 120)
-                )
-                .ok();
+                let snippet = truncate_chars(&d.content.replace('\n', " "), 120);
+                let fenced = crate::guard::fence_untrusted_raw(&d.id, &d.source_host, &snippet);
+                writeln!(&mut out, "- `{}` ({}):\n{}", d.id, d.role, fenced).ok();
             }
         }
 

@@ -2,6 +2,7 @@ import z from '@deepseek-ai/schemastery'
 import { registerMemoryXApi } from './api-routes.js'
 import { MemoryXClient } from './daemon-client.js'
 import { installLifecycleHook } from './lifecycle-hook.js'
+import { MemoryAgentController } from './memory-agent.js'
 import { installRecallHook } from './recall-hook.js'
 import { buildMemoryTools } from './tools.js'
 import { getLogger, type CordisContext, type MemoryXConfig } from './types.js'
@@ -58,6 +59,31 @@ export const Config = z.object({
     .boolean()
     .description('Skip automatic turn capture, auto-distill, and ambient recall for child/subagent sessions (e.g. TeamsX workers) to prevent memory pollution.')
     .default(true),
+  memoryAgentEnabled: z
+    .boolean()
+    .description('Enable background Hippocampus Memory Agent using a DSH-configured LLM for semantic distillation, conflict resolution, and L1 brief compilation.')
+    .default(false),
+  memoryAgentProvider: z
+    .string()
+    .description('DSH LLM provider ID for the Memory Agent (e.g. deepseek-official, pi-ai).')
+    .default(''),
+  memoryAgentModel: z
+    .string()
+    .description('DSH LLM model ID for the Memory Agent.')
+    .default(''),
+  memoryAgentDailyBudgetEnabled: z
+    .boolean()
+    .description('Enforce a daily token budget cap for the Memory Agent. Leave false (unlimited) for free or local models.')
+    .default(false),
+  memoryAgentDailyTokenBudget: z
+    .number()
+    .min(0)
+    .description('Editable daily token limit for the Memory Agent (only enforced when budget toggle is on and > 0).')
+    .default(0),
+  memoryAgentAutoIngest: z
+    .boolean()
+    .description('Automatically run lightweight CAS cold-start ingestion of README/ARCHITECTURE/ADRs for new project wings.')
+    .default(true),
 })
 
 export function apply(ctx: CordisContext, rawConfig: MemoryXConfig = {}): void {
@@ -74,8 +100,9 @@ export function apply(ctx: CordisContext, rawConfig: MemoryXConfig = {}): void {
   void client.ensureReady(2500)
 
   const recallCtrl = installRecallHook(ctx, client, config, logger)
-  installLifecycleHook(ctx, client, recallCtrl, config, logger)
-  registerMemoryXApi(ctx, client, logger)
+  const agentCtrl = new MemoryAgentController(ctx, client, config, logger)
+  installLifecycleHook(ctx, client, recallCtrl, config, logger, agentCtrl)
+  registerMemoryXApi(ctx, client, logger, agentCtrl)
 
   // Register 3 native tools (`memory_recall`, `memory_write`, `memory_code`) via injected ctx.tools.
   const toolDisposers: Array<() => void> = []
@@ -107,6 +134,7 @@ export function apply(ctx: CordisContext, rawConfig: MemoryXConfig = {}): void {
         // ignore
       }
     }
+    agentCtrl.dispose()
     await client.dispose()
   }, 'dsh-memory-x: dispose tools and daemon')
 }
@@ -122,4 +150,13 @@ export {
 } from './daemon-client.js'
 export { API_BASE, registerMemoryXApi } from './api-routes.js'
 export { SECTION_NAME, VARIABLE_NAME, SECTION_TEXT } from './recall-hook.js'
+export { isSubagentHeader } from './lifecycle-hook.js'
 export { buildMemoryTools } from './tools.js'
+export { MemoryAgentController, listDshModelCatalog } from './memory-agent.js'
+export {
+  checkBudgetAllowance,
+  loadAgentConfig,
+  loadAgentUsage,
+  recordAgentUsage,
+  saveAgentConfig,
+} from './agent-config.js'

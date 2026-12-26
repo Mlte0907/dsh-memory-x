@@ -21,6 +21,18 @@ export interface MemoryXConfig {
   releaseRepo?: string
   /** Skip automatic capture, auto-distill, and ambient recall for child/subagent sessions. Default true. */
   ignoreSubagentSessions?: boolean
+  /** Enable background Hippocampus Memory Agent using a DSH-configured LLM. Default false. */
+  memoryAgentEnabled?: boolean
+  /** DSH LLM provider ID for the Memory Agent (e.g. deepseek-official, pi-ai). */
+  memoryAgentProvider?: string
+  /** DSH LLM model ID for the Memory Agent. */
+  memoryAgentModel?: string
+  /** Enforce a daily token budget for the Memory Agent. Default false (unlimited, ideal for free/local models). */
+  memoryAgentDailyBudgetEnabled?: boolean
+  /** Editable daily token limit (0 also means unlimited). */
+  memoryAgentDailyTokenBudget?: number
+  /** Automatically run CAS workspace ingest when binding a new project wing. Default true. */
+  memoryAgentAutoIngest?: boolean
 }
 
 export interface LoggerLike {
@@ -42,8 +54,8 @@ export interface SystemPromptService {
 
 export interface ToolRunContext {
   cwd?: string
-  session?: { id?: string; header?: { cwd?: string; parentSession?: string } }
-  agent?: { session?: { id?: string; header?: { cwd?: string; parentSession?: string } } }
+  session?: { id?: string; header?: { cwd?: string; parentSession?: string; origin?: string; delegationDepth?: number } }
+  agent?: { session?: { id?: string; header?: { cwd?: string; parentSession?: string; origin?: string; delegationDepth?: number } } }
 }
 
 export interface ToolDefinition {
@@ -63,7 +75,7 @@ export interface ToolsService {
 
 export interface SessionLike {
   id?: string
-  header?: { id?: string; cwd?: string; parentSession?: string }
+  header?: { id?: string; cwd?: string; parentSession?: string; origin?: string; delegationDepth?: number }
 }
 
 export interface AgentLike {

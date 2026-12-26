@@ -158,6 +158,63 @@ impl TunnelRelation {
     }
 }
 
+/// OKF v0.3 inspired autonomous trust tier for MemoryX cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustTier {
+    #[default]
+    AutoDistilled,
+    AgentWritten,
+    EvidenceVerified,
+}
+
+impl TrustTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TrustTier::AutoDistilled => "auto_distilled",
+            TrustTier::AgentWritten => "agent_written",
+            TrustTier::EvidenceVerified => "evidence_verified",
+        }
+    }
+
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            TrustTier::AutoDistilled => "自动提取",
+            TrustTier::AgentWritten => "Agent 写入",
+            TrustTier::EvidenceVerified => "已印证",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto_distilled" | "generated" => Ok(TrustTier::AutoDistilled),
+            "agent_written" | "agent" | "agent_confirmed" => Ok(TrustTier::AgentWritten),
+            "evidence_verified" | "verified" | "human_verified" => Ok(TrustTier::EvidenceVerified),
+            other => Err(MemoryXError::InvalidArg(format!("unknown trust tier: {other}"))),
+        }
+    }
+
+    /// Recall ranking multiplier reflecting trust level.
+    pub fn recall_weight(&self) -> f64 {
+        match self {
+            TrustTier::AutoDistilled => 0.92,
+            TrustTier::AgentWritten => 1.00,
+            TrustTier::EvidenceVerified => 1.12,
+        }
+    }
+}
+
+/// Provenance source reference attached to a memory card (OKF v0.3 `sources`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRef {
+    pub kind: String,
+    pub ref_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_hash: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Wing {
     pub slug: String,
@@ -216,6 +273,14 @@ pub struct MemoryCard {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub last_recalled_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub trust_tier: TrustTier,
+    #[serde(default)]
+    pub verified_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub stale_after: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub sources: Vec<SourceRef>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +303,12 @@ pub struct SaveMemoryInput {
     pub confidence: Option<f64>,
     pub supersedes_id: Option<String>,
     pub external_embedding: Option<Vec<f32>>,
+    #[serde(default)]
+    pub stale_after: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub sources: Option<Vec<SourceRef>>,
+    #[serde(default)]
+    pub trust_tier: Option<TrustTier>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -262,7 +333,17 @@ pub struct ScoreBreakdown {
     pub scope_boost: f64,
     pub hall_boost: f64,
     pub decay_factor: f64,
+    #[serde(default = "default_one")]
+    pub trust_factor: f64,
+    #[serde(default = "default_one")]
+    pub freshness_factor: f64,
+    #[serde(default)]
+    pub is_stale: bool,
     pub final_score: f64,
+}
+
+fn default_one() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -319,6 +400,40 @@ pub struct ConsolidationReport {
     pub vault_files_written: usize,
     #[serde(default)]
     pub auto_archived: usize,
+    #[serde(default)]
+    pub lint_issues_fixed: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LintIssue {
+    pub kind: String,
+    pub severity: String,
+    pub wing_slug: Option<String>,
+    pub target_id: Option<String>,
+    pub message: String,
+    pub fixed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LintReport {
+    pub checked_wings: usize,
+    pub checked_memories: usize,
+    pub issues_found: usize,
+    pub issues_fixed: usize,
+    pub ghost_files_removed: usize,
+    pub stale_warnings: usize,
+    pub issues: Vec<LintIssue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct IngestReport {
+    pub wing_slug: String,
+    pub files_scanned: usize,
+    pub files_ingested: usize,
+    pub skipped_unchanged: usize,
+    pub skipped_injection: usize,
+    pub memories_created: usize,
+    pub memory_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -448,6 +563,10 @@ pub struct GraphNode {
     pub strength: f64,
     pub recall_count: i64,
     pub degree: usize,
+    #[serde(default)]
+    pub hub_score: f64,
+    #[serde(default)]
+    pub trust_tier: TrustTier,
     pub keywords: Vec<String>,
     pub updated_at: DateTime<Utc>,
 }

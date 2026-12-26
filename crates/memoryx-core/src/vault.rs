@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
@@ -5,38 +6,46 @@ use std::path::Path;
 use crate::storage::{render_obsidian_note_markdown, MemoryStore};
 use crate::types::{source_host_label, Hall, MemoryStatus, Result};
 
-/// Mirror MemoryX Palace into human-readable Obsidian-compatible Markdown files:
-/// - `<wing>/notes/<id>.md`: Atomic Zettelkasten notes with YAML frontmatter, `[[wikilinks]]`, and Backlinks
+/// Mirror MemoryX Palace into human-readable Obsidian + OKF v0.3 compatible Markdown files:
+/// - `index.md` & `INDEX.md`: Top-level catalog
+/// - `<wing>/index.md` & `<wing>/BRIEF.md`: Wing-level progressive disclosure catalog
+/// - `<wing>/notes/<id>.md`: Atomic notes with OKF v0.3 YAML frontmatter, `[[wikilinks]]`, and evidence footnotes
 /// - `<wing>/<hall>.md`: Hall MOC linking into atomic notes
-/// - `INDEX.md`: Top-level Obsidian Vault index
 pub fn sync_vault(store: &MemoryStore, vault_dir: &Path) -> Result<usize> {
     fs::create_dir_all(vault_dir)?;
     let wings = store.list_wings()?;
     let mut files_written = 0usize;
 
-    // Top-level index
+    // Top-level catalog (both Obsidian wikilinks and OKF v0.3 relative links in one file,
+    // avoiding case-insensitive filesystem collisions between INDEX.md and index.md).
     let mut index_md = String::new();
-    writeln!(&mut index_md, "# MemoryX Palace Vault\n").ok();
+    writeln!(
+        &mut index_md,
+        "---\nokf_version: \"0.3\"\ntype: catalog\ntitle: \"MemoryX Palace Vault\"\n---\n\n# MemoryX Palace Vault\n"
+    )
+    .ok();
     for w in &wings {
         writeln!(
             &mut index_md,
-            "- [[{}/BRIEF|{}]] (`{}`)",
-            w.slug, w.name, w.slug
+            "- [{}](./{}/index.md) · [[{}/BRIEF|Brief]] (`{}`)",
+            w.name, w.slug, w.slug, w.slug
         )
         .ok();
     }
-    fs::write(vault_dir.join("INDEX.md"), index_md)?;
+    fs::write(vault_dir.join("index.md"), index_md)?;
     files_written += 1;
 
     for w in wings {
         let wing_dir = vault_dir.join(&w.slug);
         let notes_dir = wing_dir.join("notes");
         fs::create_dir_all(&notes_dir)?;
+        let mut live_note_ids: HashSet<String> = HashSet::new();
+        let mut hall_links: Vec<(Hall, usize)> = Vec::new();
 
         // Write BRIEF.md
         let brief = store.get_or_build_l1_brief(Some(&w.slug), None, false)?;
         let brief_doc = format!(
-            "---\nwing: {}\nname: {}\nest_tokens: {}\ngenerated_at: {}\n---\n\n{}\n",
+            "---\nokf_version: \"0.3\"\nwing: {}\nname: {}\nest_tokens: {}\ngenerated_at: {}\n---\n\n{}\n",
             w.slug,
             w.name,
             brief.est_tokens,
@@ -59,11 +68,12 @@ pub fn sync_vault(store: &MemoryStore, vault_dir: &Path) -> Result<usize> {
             if active.is_empty() && superseded.is_empty() {
                 continue;
             }
+            hall_links.push((hall, active.len()));
 
             let mut md = String::new();
             writeln!(
                 &mut md,
-                "---\nwing: {}\nhall: {}\n---\n\n# {} — {}\n",
+                "---\nokf_version: \"0.3\"\nwing: {}\nhall: {}\n---\n\n# {} — {}\n",
                 w.slug,
                 hall.as_str(),
                 w.name,
@@ -72,6 +82,7 @@ pub fn sync_vault(store: &MemoryStore, vault_dir: &Path) -> Result<usize> {
             .ok();
 
             for m in active.into_iter().chain(superseded.into_iter()) {
+                live_note_ids.insert(m.id.clone());
                 let badge = match m.status {
                     MemoryStatus::Active => "ACTIVE",
                     MemoryStatus::Superseded => "SUPERSEDED",
@@ -135,6 +146,41 @@ pub fn sync_vault(store: &MemoryStore, vault_dir: &Path) -> Result<usize> {
 
             fs::write(wing_dir.join(format!("{}.md", hall.as_str())), md)?;
             files_written += 1;
+        }
+
+        // Write OKF v0.3 wing-level index.md
+        let mut wing_index = String::new();
+        writeln!(
+            &mut wing_index,
+            "---\nokf_version: \"0.3\"\ntype: catalog\nwing: {}\ntitle: \"{}\"\nest_tokens: {}\n---\n\n# {}\n\n- [Project Brief](./BRIEF.md)\n",
+            w.slug, w.name, brief.est_tokens, w.name
+        )
+        .ok();
+        for (hall, count) in hall_links {
+            writeln!(
+                &mut wing_index,
+                "- [{} ({})](./{}.md) — {count} active",
+                hall.label_zh(),
+                hall.as_str(),
+                hall.as_str()
+            )
+            .ok();
+        }
+        fs::write(wing_dir.join("index.md"), wing_index)?;
+        files_written += 1;
+
+        // Clean up ghost note files for archived/deleted memories
+        if let Ok(entries) = fs::read_dir(&notes_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("md") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        if !live_note_ids.contains(stem) {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                }
+            }
         }
     }
 

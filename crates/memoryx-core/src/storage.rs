@@ -12,11 +12,13 @@ use crate::types::{
     normalize_source_host, source_host_label, BrainAnalytics, BrainStats, DailyActivity, Drawer,
     GraphEdge, GraphNode, Hall, HallBreakdown, HealthBreakdown, KnowledgeGraph, LinkedNoteRef,
     MemoryCard, MemoryStatus, MemoryXError, NoteDetail, PlatformBreakdown, ProjectBrief, Result,
-    Room, SaveMemoryInput, Tunnel, TunnelRelation, Wing, WingBreakdown,
+    Room, SaveMemoryInput, SourceRef, TrustTier, Tunnel, TunnelRelation, Wing, WingBreakdown,
 };
 
 pub const GLOBAL_WING: &str = "global";
 pub const DEFAULT_ROOM: &str = "general";
+
+pub(crate) const MEMORY_COLUMNS: &str = "id, wing_slug, room_slug, hall, title, summary, body, keywords_json, cause, outcome, prevention, drawer_id, source_host, session_id, status, superseded_by, confidence, importance, strength, recall_count, valid_from, valid_until, created_at, updated_at, last_recalled_at, trust_tier, verified_at, stale_after, sources_json";
 
 pub struct MemoryStore {
     pub(crate) conn: Connection,
@@ -166,11 +168,81 @@ impl MemoryStore {
                 created_at TEXT NOT NULL,
                 PRIMARY KEY (session_id, memory_id, action)
             );
+
+            CREATE TABLE IF NOT EXISTS ingested_files (
+                wing_slug TEXT NOT NULL,
+                rel_path TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                memory_ids_json TEXT NOT NULL DEFAULT '[]',
+                ingested_at TEXT NOT NULL,
+                PRIMARY KEY (wing_slug, rel_path),
+                FOREIGN KEY (wing_slug) REFERENCES wings(slug) ON DELETE CASCADE
+            );
             "#,
         )?;
 
+        self.migrate_schema()?;
         self.ensure_wing(GLOBAL_WING, "Global Brain", None, None)?;
         self.ensure_room(GLOBAL_WING, DEFAULT_ROOM, Some("Cross-project principles and preferences"))?;
+        Ok(())
+    }
+
+    fn migrate_schema(&self) -> Result<()> {
+        let mut existing_cols: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(memories)")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            for r in rows {
+                existing_cols.insert(r?);
+            }
+        }
+
+        let additions = [
+            ("trust_tier", "TEXT NOT NULL DEFAULT 'auto_distilled'"),
+            ("verified_at", "TEXT"),
+            ("stale_after", "TEXT"),
+            ("sources_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ];
+        for (col, ddl) in additions {
+            if !existing_cols.contains(col) {
+                self.conn.execute(
+                    &format!("ALTER TABLE memories ADD COLUMN {col} {ddl}"),
+                    [],
+                )?;
+            }
+        }
+
+        // Idempotent backfill for legacy rows: drawer_id -> sources_json
+        let mut backfill: Vec<(String, String)> = Vec::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, drawer_id FROM memories WHERE (sources_json IS NULL OR sources_json = '' OR sources_json = '[]') AND drawer_id IS NOT NULL AND drawer_id != ''",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for r in rows {
+                backfill.push(r?);
+            }
+        }
+        for (id, drawer_id) in backfill {
+            let sources = vec![SourceRef {
+                kind: "drawer".to_string(),
+                ref_id: drawer_id,
+                label: None,
+                content_hash: None,
+            }];
+            let json = serde_json::to_string(&sources)?;
+            self.conn.execute(
+                "UPDATE memories SET sources_json = ?2 WHERE id = ?1",
+                params![id, json],
+            )?;
+        }
+
+        // Idempotent backfill: high-recall & reinforced cards qualify as evidence_verified
+        self.conn.execute(
+            "UPDATE memories SET trust_tier = 'evidence_verified', verified_at = COALESCE(verified_at, updated_at) WHERE trust_tier = 'auto_distilled' AND recall_count >= 3 AND strength >= 1.5",
+            [],
+        )?;
+
         Ok(())
     }
 
@@ -413,7 +485,59 @@ impl MemoryStore {
         let confidence = input.confidence.unwrap_or(0.85).clamp(0.1, 1.0);
 
         let id = format!("mem_{}", Uuid::new_v4().simple());
-        let now = Utc::now().to_rfc3339();
+        let now_dt = Utc::now();
+        let now = now_dt.to_rfc3339();
+
+        let has_structured_proof = input
+            .cause
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty())
+            && (input
+                .outcome
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+                || input
+                    .prevention
+                    .as_deref()
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty()));
+
+        let trust_tier = input.trust_tier.unwrap_or_else(|| {
+            if has_structured_proof {
+                TrustTier::EvidenceVerified
+            } else if source_host == "memoryx-evolve" || source_host == "memoryx-agent" {
+                TrustTier::AgentWritten
+            } else if matches!(source_host.as_str(), "cli" | "mcp" | "code-mode" | "antigravity" | "claude-code" | "cursor" | "codex") {
+                TrustTier::AgentWritten
+            } else {
+                TrustTier::AutoDistilled
+            }
+        });
+        let verified_at = if trust_tier == TrustTier::EvidenceVerified {
+            Some(now.clone())
+        } else {
+            None
+        };
+
+        let stale_after = input
+            .stale_after
+            .map(|dt| dt.to_rfc3339())
+            .or_else(|| infer_stale_after(&title, &summary, now_dt).map(|dt| dt.to_rfc3339()));
+
+        let mut sources = input.sources.unwrap_or_default();
+        if let Some(did) = input.drawer_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !sources.iter().any(|s| s.kind == "drawer" && s.ref_id == did) {
+                sources.push(SourceRef {
+                    kind: "drawer".to_string(),
+                    ref_id: did.to_string(),
+                    label: None,
+                    content_hash: None,
+                });
+            }
+        }
+        let sources_json = serde_json::to_string(&sources)?;
 
         self.conn.execute(
             r#"
@@ -421,12 +545,14 @@ impl MemoryStore {
                 id, wing_slug, room_slug, hall, title, summary, body, keywords_json,
                 cause, outcome, prevention, drawer_id, source_host, session_id,
                 status, superseded_by, confidence, importance, strength, recall_count,
-                valid_from, valid_until, created_at, updated_at, last_recalled_at
+                valid_from, valid_until, created_at, updated_at, last_recalled_at,
+                trust_tier, verified_at, stale_after, sources_json
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8,
                 ?9, ?10, ?11, ?12, ?13, ?14,
                 'active', NULL, ?15, ?16, 1.0, 0,
-                ?17, NULL, ?17, ?17, NULL
+                ?17, NULL, ?17, ?17, NULL,
+                ?18, ?19, ?20, ?21
             )
             "#,
             params![
@@ -447,6 +573,10 @@ impl MemoryStore {
                 confidence,
                 importance,
                 now,
+                trust_tier.as_str(),
+                verified_at,
+                stale_after,
+                sources_json,
             ],
         )?;
 
@@ -511,12 +641,9 @@ impl MemoryStore {
     }
 
     pub fn get_memory(&self, id: &str) -> Result<Option<MemoryCard>> {
+        let sql = format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?1");
         self.conn
-            .query_row(
-                "SELECT id, wing_slug, room_slug, hall, title, summary, body, keywords_json, cause, outcome, prevention, drawer_id, source_host, session_id, status, superseded_by, confidence, importance, strength, recall_count, valid_from, valid_until, created_at, updated_at, last_recalled_at FROM memories WHERE id = ?1",
-                params![id],
-                row_to_memory,
-            )
+            .query_row(&sql, params![id], row_to_memory)
             .optional()
             .map_err(Into::into)
     }
@@ -528,9 +655,7 @@ impl MemoryStore {
         status: Option<MemoryStatus>,
         limit: usize,
     ) -> Result<Vec<MemoryCard>> {
-        let mut sql = String::from(
-            "SELECT id, wing_slug, room_slug, hall, title, summary, body, keywords_json, cause, outcome, prevention, drawer_id, source_host, session_id, status, superseded_by, confidence, importance, strength, recall_count, valid_from, valid_until, created_at, updated_at, last_recalled_at FROM memories WHERE 1=1",
-        );
+        let mut sql = format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE 1=1");
         let mut bind: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(w) = wing_slug {
             sql.push_str(" AND wing_slug = ?");
@@ -618,7 +743,46 @@ impl MemoryStore {
         Ok(())
     }
 
-    /// Reinforce recalled memories (Ebbinghaus spacing boost).
+    pub fn update_memory_trust_and_sources(
+        &self,
+        id: &str,
+        trust_tier: TrustTier,
+        verified_at: Option<DateTime<Utc>>,
+        sources: &[SourceRef],
+    ) -> Result<()> {
+        let sources_json = serde_json::to_string(sources)?;
+        let v_str = verified_at.map(|dt| dt.to_rfc3339());
+        self.conn.execute(
+            "UPDATE memories SET trust_tier = ?2, verified_at = ?3, sources_json = ?4 WHERE id = ?1",
+            params![id, trust_tier.as_str(), v_str, sources_json],
+        )?;
+        Ok(())
+    }
+
+    /// Update memory content fields (advances updated_at so stale verifications lapse per OKF v0.3).
+    pub fn update_memory_content(
+        &self,
+        id: &str,
+        title: &str,
+        summary: &str,
+        body: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        let wing: Option<String> = self
+            .conn
+            .query_row("SELECT wing_slug FROM memories WHERE id = ?1", params![id], |r| r.get(0))
+            .optional()?;
+        self.conn.execute(
+            "UPDATE memories SET title = ?2, summary = ?3, body = ?4, updated_at = ?5 WHERE id = ?1",
+            params![id, title.trim(), summary.trim(), body.trim(), now],
+        )?;
+        if let Some(w) = wing {
+            let _ = self.mark_brief_stale(&w);
+        }
+        Ok(())
+    }
+
+    /// Reinforce recalled memories (Ebbinghaus spacing boost + autonomous verification promotion).
     pub fn mark_recalled(&self, ids: &[String], session_id: Option<&str>) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
@@ -626,7 +790,21 @@ impl MemoryStore {
         let now = Utc::now().to_rfc3339();
         for id in ids {
             self.conn.execute(
-                "UPDATE memories SET recall_count = recall_count + 1, strength = MIN(5.0, strength + 0.15), last_recalled_at = ?2 WHERE id = ?1",
+                r#"
+                UPDATE memories
+                SET recall_count = recall_count + 1,
+                    strength = MIN(5.0, strength + 0.15),
+                    last_recalled_at = ?2,
+                    trust_tier = CASE
+                        WHEN recall_count + 1 >= 3 AND MIN(5.0, strength + 0.15) >= 1.5 THEN 'evidence_verified'
+                        ELSE trust_tier
+                    END,
+                    verified_at = CASE
+                        WHEN recall_count + 1 >= 3 AND MIN(5.0, strength + 0.15) >= 1.5 THEN ?2
+                        ELSE verified_at
+                    END
+                WHERE id = ?1
+                "#,
                 params![id, now],
             )?;
             if let Some(sid) = session_id {
@@ -634,6 +812,45 @@ impl MemoryStore {
             }
         }
         Ok(())
+    }
+
+    pub fn list_recent_drawers(&self, wing_slug: Option<&str>, limit: usize) -> Result<Vec<Drawer>> {
+        let cap = limit.clamp(1, 50) as i64;
+        if let Some(w) = wing_slug.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, wing_slug, room_slug, session_id, source_host, role, content, content_hash, created_at FROM drawers WHERE wing_slug = ?1 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![sanitize_slug(w), cap], row_to_drawer)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, wing_slug, room_slug, session_id, source_host, role, content, content_hash, created_at FROM drawers ORDER BY created_at DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![cap], row_to_drawer)?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(Into::into)
+        }
+    }
+
+    /// Override cached L1 brief with an LLM-compiled summary if within safe token bounds.
+    pub fn override_l1_brief(&self, wing_slug: &str, brief_markdown: &str) -> Result<ProjectBrief> {
+        let wing = self.resolve_wing(Some(wing_slug), None)?;
+        let trimmed = brief_markdown.trim();
+        let est_tokens = crate::disclosure::estimate_tokens(trimmed);
+        if trimmed.is_empty() || est_tokens > 650 {
+            return Err(MemoryXError::InvalidArg(format!(
+                "compiled brief must be non-empty and <= 650 tokens (got {est_tokens})"
+            )));
+        }
+        let brief = ProjectBrief {
+            wing_slug: wing,
+            brief_markdown: trimmed.to_string(),
+            est_tokens,
+            generated_at: Utc::now(),
+        };
+        self.save_cached_brief(&brief)?;
+        Ok(brief)
     }
 
     pub fn record_session_memory(&self, session_id: &str, memory_id: &str, action: &str) -> Result<()> {
@@ -646,12 +863,13 @@ impl MemoryStore {
     }
 
     pub fn get_session_working_memories(&self, session_id: &str, limit: usize) -> Result<Vec<MemoryCard>> {
-        let mut stmt = self.conn.prepare(
+        let sql = format!(
             r#"
             SELECT m.id, m.wing_slug, m.room_slug, m.hall, m.title, m.summary, m.body, m.keywords_json,
                    m.cause, m.outcome, m.prevention, m.drawer_id, m.source_host, m.session_id,
                    m.status, m.superseded_by, m.confidence, m.importance, m.strength, m.recall_count,
-                   m.valid_from, m.valid_until, m.created_at, m.updated_at, m.last_recalled_at
+                   m.valid_from, m.valid_until, m.created_at, m.updated_at, m.last_recalled_at,
+                   m.trust_tier, m.verified_at, m.stale_after, m.sources_json
             FROM session_working_memories sw
             JOIN memories m ON m.id = sw.memory_id
             WHERE sw.session_id = ?1 AND m.status = 'active'
@@ -659,7 +877,8 @@ impl MemoryStore {
             ORDER BY MAX(sw.created_at) DESC
             LIMIT ?2
             "#,
-        )?;
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![session_id, limit as i64], row_to_memory)?;
         rows.collect::<std::result::Result<Vec<_>, _>>()
             .map_err(Into::into)
@@ -1128,9 +1347,7 @@ impl MemoryStore {
         limit: usize,
     ) -> Result<KnowledgeGraph> {
         let cap = limit.clamp(10, 260);
-        let mut sql = String::from(
-            "SELECT id, wing_slug, room_slug, hall, title, summary, body, keywords_json, cause, outcome, prevention, drawer_id, source_host, session_id, status, superseded_by, confidence, importance, strength, recall_count, valid_from, valid_until, created_at, updated_at, last_recalled_at FROM memories WHERE 1=1",
-        );
+        let mut sql = format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE 1=1");
         let mut bind: Vec<rusqlite::types::Value> = Vec::new();
         if !include_archived {
             sql.push_str(" AND status != 'archived'");
@@ -1265,12 +1482,16 @@ impl MemoryStore {
             }
         }
 
+        let hub_scores = compute_pagerank(&cards, &edges);
+
         let mut wing_set: HashSet<String> = HashSet::new();
         let mut platform_set: HashSet<String> = HashSet::new();
         let nodes: Vec<GraphNode> = cards
             .into_iter()
             .map(|c| {
                 let deg = *degree_map.get(&c.id).unwrap_or(&0);
+                let hub_score = *hub_scores.get(&c.id).unwrap_or(&0.0);
+                let trust_tier = effective_trust_tier(&c);
                 wing_set.insert(c.wing_slug.clone());
                 platform_set.insert(c.source_host.clone());
                 GraphNode {
@@ -1286,6 +1507,8 @@ impl MemoryStore {
                     strength: c.strength,
                     recall_count: c.recall_count,
                     degree: deg,
+                    hub_score,
+                    trust_tier,
                     keywords: c.keywords,
                     updated_at: c.updated_at,
                 }
@@ -1367,7 +1590,10 @@ pub fn render_obsidian_note_markdown(
     use std::fmt::Write as _;
     let mut md = String::new();
     let esc = |s: &str| s.replace('"', "\\\"");
+    let eff_trust = effective_trust_tier(card);
+
     writeln!(&mut md, "---").ok();
+    writeln!(&mut md, "okf_version: \"0.3\"").ok();
     writeln!(&mut md, "id: {}", card.id).ok();
     writeln!(&mut md, "title: \"{}\"", esc(&card.title)).ok();
     writeln!(&mut md, "wing: {}", card.wing_slug).ok();
@@ -1376,6 +1602,31 @@ pub fn render_obsidian_note_markdown(
     writeln!(&mut md, "source_host: {}", card.source_host).ok();
     writeln!(&mut md, "platform: \"{}\"", source_host_label(&card.source_host)).ok();
     writeln!(&mut md, "status: {}", card.status.as_str()).ok();
+    if let Some(sb) = card.superseded_by.as_deref() {
+        writeln!(&mut md, "superseded_by: {sb}").ok();
+    }
+    writeln!(&mut md, "generated:").ok();
+    writeln!(&mut md, "  by: \"{}\"", esc(&card.source_host)).ok();
+    writeln!(&mut md, "  at: \"{}\"", card.created_at.to_rfc3339()).ok();
+    writeln!(&mut md, "verified:").ok();
+    writeln!(&mut md, "  tier: {}", eff_trust.as_str()).ok();
+    if let Some(vt) = card.verified_at {
+        writeln!(&mut md, "  at: \"{}\"", vt.to_rfc3339()).ok();
+    }
+    if let Some(sa) = card.stale_after {
+        writeln!(&mut md, "stale_after: \"{}\"", sa.to_rfc3339()).ok();
+    }
+    if !card.sources.is_empty() {
+        writeln!(&mut md, "sources:").ok();
+        for (idx, src) in card.sources.iter().enumerate() {
+            writeln!(&mut md, "  - id: src-{}", idx + 1).ok();
+            writeln!(&mut md, "    kind: {}", src.kind).ok();
+            writeln!(&mut md, "    ref: \"{}\"", esc(&src.ref_id)).ok();
+            if let Some(hash) = src.content_hash.as_deref() {
+                writeln!(&mut md, "    hash: \"{hash}\"").ok();
+            }
+        }
+    }
     writeln!(&mut md, "strength: {:.2}", card.strength).ok();
     writeln!(&mut md, "recall_count: {}", card.recall_count).ok();
     writeln!(&mut md, "updated_at: {}", card.updated_at.to_rfc3339()).ok();
@@ -1395,9 +1646,10 @@ pub fn render_obsidian_note_markdown(
     writeln!(&mut md, "# {}\n", card.title).ok();
     writeln!(
         &mut md,
-        "> **Source Agent**: `{}` ({}) | **Location**: `[[{}/BRIEF|{}]] / {}` | **Hall**: `{}`\n",
+        "> **Source Agent**: `{}` ({}) | **Trust**: `{}` | **Location**: `[[{}/BRIEF|{}]] / {}` | **Hall**: `{}`\n",
         card.source_host,
         source_host_label(&card.source_host),
+        eff_trust.as_str(),
         card.wing_slug,
         card.wing_slug,
         card.room_slug,
@@ -1420,10 +1672,15 @@ pub fn render_obsidian_note_markdown(
     if !outgoing.is_empty() {
         writeln!(&mut md, "\n## Outgoing Links").ok();
         for r in outgoing {
+            let rel_path = if r.wing_slug == card.wing_slug {
+                format!("./{}.md", r.id)
+            } else {
+                format!("../../{}/notes/{}.md", r.wing_slug, r.id)
+            };
             writeln!(
                 &mut md,
-                "- `{}` [[{}/notes/{}|{}]] (`{}`)",
-                r.relation, r.wing_slug, r.id, r.title, r.source_host
+                "- `{}` [{}]({}) · [[{}/notes/{}|{}]] (`{}`)",
+                r.relation, r.title, rel_path, r.wing_slug, r.id, r.title, r.source_host
             )
             .ok();
         }
@@ -1431,12 +1688,24 @@ pub fn render_obsidian_note_markdown(
     if !backlinks.is_empty() {
         writeln!(&mut md, "\n## Backlinks").ok();
         for r in backlinks {
+            let rel_path = if r.wing_slug == card.wing_slug {
+                format!("./{}.md", r.id)
+            } else {
+                format!("../../{}/notes/{}.md", r.wing_slug, r.id)
+            };
             writeln!(
                 &mut md,
-                "- `{}` [[{}/notes/{}|{}]] (`{}`)",
-                r.relation, r.wing_slug, r.id, r.title, r.source_host
+                "- `{}` [{}]({}) · [[{}/notes/{}|{}]] (`{}`)",
+                r.relation, r.title, rel_path, r.wing_slug, r.id, r.title, r.source_host
             )
             .ok();
+        }
+    }
+    if !card.sources.is_empty() {
+        writeln!(&mut md, "\n## Evidence Sources").ok();
+        for (idx, src) in card.sources.iter().enumerate() {
+            let label = src.label.as_deref().unwrap_or(&src.ref_id);
+            writeln!(&mut md, "[^src-{}]: `{}` `{}` ({label})", idx + 1, src.kind, src.ref_id).ok();
         }
     }
     md
@@ -1572,12 +1841,100 @@ pub(crate) fn row_to_drawer(row: &rusqlite::Row<'_>) -> rusqlite::Result<Drawer>
     })
 }
 
+/// OKF v0.3 trust invalidation rule:
+/// `EvidenceVerified` only remains active when `verified_at >= updated_at`.
+pub fn effective_trust_tier(card: &MemoryCard) -> TrustTier {
+    if card.trust_tier == TrustTier::EvidenceVerified {
+        match card.verified_at {
+            Some(vt) if vt >= card.updated_at => TrustTier::EvidenceVerified,
+            _ => TrustTier::AgentWritten,
+        }
+    } else {
+        card.trust_tier
+    }
+}
+
+fn infer_stale_after(title: &str, summary: &str, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let lower = format!("{title} {summary}").to_ascii_lowercase();
+    let temporary_cues = [
+        "workaround",
+        "temp fix",
+        "temporary",
+        "临时",
+        "暂时",
+        "待修复",
+        "beta.",
+        "alpha.",
+        "rc.",
+    ];
+    if temporary_cues.iter().any(|c| lower.contains(c)) {
+        Some(now + Duration::days(45))
+    } else {
+        None
+    }
+}
+
+fn compute_pagerank(cards: &[MemoryCard], edges: &[GraphEdge]) -> HashMap<String, f64> {
+    let n = cards.len();
+    if n == 0 {
+        return HashMap::new();
+    }
+    let id_to_idx: HashMap<&str, usize> = cards
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id.as_str(), i))
+        .collect();
+
+    let mut adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    for e in edges {
+        if let (Some(&u), Some(&v)) = (id_to_idx.get(e.source.as_str()), id_to_idx.get(e.target.as_str())) {
+            if u != v {
+                let w = e.weight.max(0.1);
+                adj[u].push((v, w));
+                adj[v].push((u, w));
+            }
+        }
+    }
+
+    let damping = 0.85;
+    let init = 1.0 / (n as f64);
+    let mut pr = vec![init; n];
+    for _ in 0..15 {
+        let mut next = vec![(1.0 - damping) / (n as f64); n];
+        for (u, neighbors) in adj.iter().enumerate() {
+            let total_w: f64 = neighbors.iter().map(|(_, w)| *w).sum();
+            if total_w > 0.0 {
+                for &(v, w) in neighbors {
+                    next[v] += damping * pr[u] * (w / total_w);
+                }
+            } else {
+                let share = damping * pr[u] / (n as f64);
+                for x in &mut next {
+                    *x += share;
+                }
+            }
+        }
+        pr = next;
+    }
+
+    let max_pr = pr.iter().copied().fold(0.0_f64, f64::max).max(1e-9);
+    cards
+        .iter()
+        .enumerate()
+        .map(|(i, c)| (c.id.clone(), (pr[i] / max_pr * 1000.0).round() / 1000.0))
+        .collect()
+}
+
 pub(crate) fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryCard> {
     let hall_str: String = row.get(3)?;
     let kw_json: String = row.get(7)?;
     let status_str: String = row.get(14)?;
     let valid_until_s: Option<String> = row.get(21)?;
     let last_rec_s: Option<String> = row.get(24)?;
+    let trust_str: String = row.get(25)?;
+    let verified_at_s: Option<String> = row.get(26)?;
+    let stale_after_s: Option<String> = row.get(27)?;
+    let sources_json: String = row.get(28)?;
 
     Ok(MemoryCard {
         id: row.get(0)?,
@@ -1605,6 +1962,10 @@ pub(crate) fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryC
         created_at: parse_dt(&row.get::<_, String>(22)?),
         updated_at: parse_dt(&row.get::<_, String>(23)?),
         last_recalled_at: last_rec_s.as_deref().map(parse_dt),
+        trust_tier: TrustTier::from_str(&trust_str).unwrap_or(TrustTier::AutoDistilled),
+        verified_at: verified_at_s.as_deref().map(parse_dt),
+        stale_after: stale_after_s.as_deref().map(parse_dt),
+        sources: serde_json::from_str(&sources_json).unwrap_or_default(),
     })
 }
 

@@ -77,6 +77,8 @@ var PLATFORM_META = {
   cursor: { label: "Cursor", color: "#34d399" },
   codex: { label: "Codex", color: "#a3e635" },
   "memoryx-evolve": { label: "\u81EA\u8FDB\u5316", color: "#fbbf24" },
+  "memoryx-agent": { label: "\u6D77\u9A6C\u4F53", color: "#f472b6" },
+  "memoryx-ingest": { label: "\u51B7\u542F\u52A8\u7F16\u8BD1", color: "#2dd4bf" },
   "code-mode": { label: "Code Mode", color: "#22d3ee" },
   cli: { label: "CLI", color: "#94a3b8" },
   mcp: { label: "MCP", color: "#818cf8" }
@@ -1103,8 +1105,10 @@ function GalaxyGraphView(props) {
               const isMatch = q ? String(n.title || "").toLowerCase().includes(q) : true;
               const inNeighborhood = !hoverId || neighborSet.has(n.id);
               const op = !isMatch ? 0.16 : inNeighborhood ? 1 : 0.24;
-              const radius = Math.min(14, 5 + Math.sqrt((n.degree ?? 0) + 1) * 1.7 + Number(n.importance ?? 0.7) * 2.4);
-              const showLabel = isSel || isHover || q && isMatch || (n.degree ?? 0) >= 2 || nodes.length <= 16;
+              const hubBoost = Number(n.hub_score ?? 0) * 4.2;
+              const radius = Math.min(16, 5 + Math.sqrt((n.degree ?? 0) + 1) * 1.5 + Number(n.importance ?? 0.7) * 2 + hubBoost);
+              const isHub = Number(n.hub_score ?? 0) >= 0.75;
+              const showLabel = isSel || isHover || isHub || q && isMatch || (n.degree ?? 0) >= 2 || nodes.length <= 16;
               return h(
                 "g",
                 {
@@ -1118,7 +1122,7 @@ function GalaxyGraphView(props) {
                     props.onSelectNode(n.id);
                   }
                 },
-                isSel || isHover ? h("circle", { r: radius + 6, fill: col, opacity: 0.22, filter: "url(#mx-glow)" }) : null,
+                isSel || isHover || isHub ? h("circle", { r: radius + (isHub ? 7 : 6), fill: col, opacity: isSel || isHover ? 0.24 : 0.12, filter: "url(#mx-glow)" }) : null,
                 h("circle", {
                   r: radius,
                   fill: col,
@@ -1181,6 +1185,13 @@ function GalaxyGraphView(props) {
 }
 function MemoryXPanel(props) {
   const [view, setView] = useState("overview");
+  const [agentStatus, setAgentStatus] = useState(null);
+  const [agentSaving, setAgentSaving] = useState(false);
+  const [agentRunOut, setAgentRunOut] = useState("");
+  const [agentModelRef, setAgentModelRef] = useState("");
+  const [agentBudgetInput, setAgentBudgetInput] = useState("0");
+  const [lintReport, setLintReport] = useState(null);
+  const [lintLoading, setLintLoading] = useState(false);
   const [analytics, setAnalytics] = useState(null);
   const [version, setVersion] = useState("");
   const [selectedWing, setSelectedWing] = useState("");
@@ -1301,15 +1312,81 @@ function MemoryXPanel(props) {
   useEffect(() => {
     void loadAll();
   }, [hallFilter]);
+  const loadAgentStatus = useCallback(async () => {
+    try {
+      const res = await fetchJson(`${BASE}/agent/config`);
+      setAgentStatus(res);
+      const p = String(res?.config?.provider ?? "").trim();
+      const m = String(res?.config?.model ?? "").trim();
+      setAgentModelRef(p && m ? `${p}/${m}` : m);
+      setAgentBudgetInput(String(res?.config?.dailyTokenBudget ?? 0));
+    } catch {
+    }
+  }, []);
+  const saveAgentPatch = async (patch) => {
+    setAgentSaving(true);
+    try {
+      const res = await fetchJson(`${BASE}/agent/config`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(patch)
+      });
+      setAgentStatus(res);
+      const p = String(res?.config?.provider ?? "").trim();
+      const m = String(res?.config?.model ?? "").trim();
+      setAgentModelRef(p && m ? `${p}/${m}` : m);
+      setAgentBudgetInput(String(res?.config?.dailyTokenBudget ?? 0));
+    } catch (err) {
+      setAgentRunOut(`\u4FDD\u5B58\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAgentSaving(false);
+    }
+  };
+  const runAgentSleepNow = async () => {
+    setAgentSaving(true);
+    setAgentRunOut("\u6D77\u9A6C\u4F53\u6B63\u5728\u540E\u53F0\u6574\u7406\u8BB0\u5FC6...");
+    try {
+      const res = await fetchJson(`${BASE}/agent/run`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ wing_slug: selectedWing || void 0 })
+      });
+      setAgentRunOut(JSON.stringify(res, null, 2));
+      void loadAgentStatus();
+      void loadAll(selectedWing);
+    } catch (err) {
+      setAgentRunOut(`\u6574\u7406\u5931\u8D25: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setAgentSaving(false);
+    }
+  };
+  const runLintAudit = async (autoFix) => {
+    setLintLoading(true);
+    try {
+      const res = autoFix ? await fetchJson(`${BASE}/lint/fix`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ wing_slug: selectedWing || void 0 })
+      }) : await fetchJson(`${BASE}/lint${selectedWing ? `?wing=${encodeURIComponent(selectedWing)}` : ""}`);
+      setLintReport(res?.report ?? res);
+    } catch (err) {
+      setLintReport({ error: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setLintLoading(false);
+    }
+  };
   useEffect(() => {
     if (view === "setup" && !setupInfo) {
       fetchJson(`${BASE}/setup`).then((res) => setSetupInfo(res)).catch(() => {
       });
     }
+    if (view === "agent" && !agentStatus) {
+      void loadAgentStatus();
+    }
     if (view === "graph" && !graphData) {
       void loadGraph();
     }
-  }, [view, setupInfo, graphData]);
+  }, [view, setupInfo, graphData, agentStatus]);
   useEffect(() => {
     if (view === "palace" && selectedCardId) {
       void loadNote(selectedCardId);
@@ -1441,6 +1518,7 @@ function MemoryXPanel(props) {
             ["palace", `\u7B14\u8BB0\u4E0E\u5BAB\u6BBF (${memories.length})`],
             ["brief", "L1 \u7B80\u62A5"],
             ["search", "\u68C0\u7D22 & Code Mode"],
+            ["agent", "\u6D77\u9A6C\u4F53\u8BBE\u7F6E"],
             ["setup", "\u591A\u5BBF\u4E3B\u63A5\u5165"]
           ].map(
             ([id, label]) => h(
@@ -2112,7 +2190,232 @@ function MemoryXPanel(props) {
         codeOut ? h("pre", { className: "mx-pre" }, codeOut) : null
       )
     ) : null,
-    // VIEW 5: Multi-Host MCP Setup
+    // VIEW 5: Hippocampus Memory Agent Settings + Health Lint
+    view === "agent" ? (() => {
+      const cfg = agentStatus?.config || {
+        enabled: false,
+        provider: "",
+        model: "",
+        dailyBudgetEnabled: false,
+        dailyTokenBudget: 0,
+        autoIngest: true
+      };
+      const usage = agentStatus?.usage || { date: "", totalTokens: 0, callsCount: 0 };
+      const budget = agentStatus?.budget || { unlimited: true, usedTokens: 0, limitTokens: 0 };
+      const providers = Array.isArray(agentStatus?.providers) ? agentStatus.providers : [];
+      const parseRef = (ref) => {
+        const idx = ref.indexOf("/");
+        if (idx > 0) return { provider: ref.slice(0, idx).trim(), model: ref.slice(idx + 1).trim() };
+        return { provider: cfg.provider || "", model: ref.trim() };
+      };
+      return h(
+        "div",
+        { className: "mx-bento-mid" },
+        h(
+          "div",
+          { className: "mx-bento-card" },
+          h(
+            "div",
+            { className: "mx-card-head" },
+            h("span", { className: "mx-card-title" }, "\u6D77\u9A6C\u4F53\u8BB0\u5FC6\u667A\u80FD\u4F53\uFF08DSH \u6A21\u578B\u526F\u8111\uFF09"),
+            h(
+              "span",
+              { className: "mx-pill" },
+              agentStatus?.llmAvailable ? "\u5BBF\u4E3B LLM \u5DF2\u5C31\u7EEA" : "\u4EC5\u672C\u5730 Rust \u89C4\u5219\u6A21\u5F0F"
+            )
+          ),
+          h(
+            "div",
+            { className: "mx-card-sub", style: { marginBottom: 10 } },
+            "\u542F\u7528\u540E\uFF0CMemoryX \u5C06\u5728\u540E\u53F0\u7A7A\u95F2\u671F\u590D\u7528\u4F60\u5728 DSH \u4E2D\u914D\u7F6E\u7684\u6A21\u578B\u6267\u884C\u8BED\u4E49\u84B8\u998F\u3001\u51B2\u7A81\u88C1\u51B3\u4E0E L1 \u7B80\u62A5\u91CD\u7F16\uFF1B\u70ED\u8DEF\u5F84\u53EC\u56DE\u4ECD 100% \u672C\u5730\u6BEB\u79D2\u7EA7\u6267\u884C\u3002\u672A\u542F\u7528\u3001\u5931\u8D25\u6216\u8D85\u9884\u7B97\u65F6\u81EA\u52A8\u65E0\u7F1D\u56DE\u9000\u7EAF Rust \u89C4\u5219\u5F15\u64CE\u3002"
+          ),
+          h(
+            "label",
+            { className: "mx-row", style: { gap: 8, marginBottom: 10, cursor: "pointer" } },
+            h("input", {
+              type: "checkbox",
+              checked: Boolean(cfg.enabled),
+              disabled: agentSaving,
+              onChange: (e) => void saveAgentPatch({ enabled: Boolean(e.target.checked) })
+            }),
+            h("span", null, "\u542F\u7528\u6D77\u9A6C\u4F53\u8BB0\u5FC6\u667A\u80FD\u4F53")
+          ),
+          h(
+            "div",
+            { style: { marginBottom: 10 } },
+            h("div", { className: "mx-card-sub", style: { marginBottom: 4 } }, "\u9009\u62E9\u6216\u8F93\u5165\u6A21\u578B\uFF08provider/model\uFF09\uFF1A"),
+            h(
+              "div",
+              { className: "mx-row", style: { gap: 8 } },
+              providers.length > 0 ? h(
+                "select",
+                {
+                  className: "mx-select",
+                  value: providers.some((p) => (p.models || []).some((m) => `${p.id}/${m.id}` === agentModelRef)) ? agentModelRef : "",
+                  onChange: (e) => {
+                    const val = String(e.target.value);
+                    if (!val) return;
+                    setAgentModelRef(val);
+                    const { provider, model } = parseRef(val);
+                    void saveAgentPatch({ provider, model });
+                  }
+                },
+                h("option", { value: "" }, "-- \u4ECE DSH \u5DF2\u914D\u7F6E\u6A21\u578B\u4E2D\u9009\u62E9 --"),
+                providers.map(
+                  (p) => h(
+                    "optgroup",
+                    { key: p.id, label: p.name || p.id },
+                    (p.models || []).map(
+                      (m) => h(
+                        "option",
+                        { key: `${p.id}/${m.id}`, value: `${p.id}/${m.id}` },
+                        `${m.name || m.id} (${p.id}/${m.id})`
+                      )
+                    )
+                  )
+                )
+              ) : null,
+              h("input", {
+                className: "mx-input",
+                style: { minWidth: 200 },
+                value: agentModelRef,
+                placeholder: "provider/model",
+                onChange: (e) => setAgentModelRef(String(e.target.value))
+              }),
+              h(
+                "button",
+                {
+                  className: "mx-btn secondary",
+                  disabled: agentSaving,
+                  onClick: () => {
+                    const { provider, model } = parseRef(agentModelRef);
+                    void saveAgentPatch({ provider, model });
+                  }
+                },
+                "\u4FDD\u5B58\u6A21\u578B"
+              )
+            )
+          ),
+          h(
+            "div",
+            {
+              style: {
+                padding: 10,
+                borderRadius: 8,
+                border: "1px solid rgba(148,163,184,0.2)",
+                marginBottom: 10
+              }
+            },
+            h(
+              "label",
+              { className: "mx-row", style: { gap: 8, marginBottom: 8, cursor: "pointer" } },
+              h("input", {
+                type: "checkbox",
+                checked: Boolean(cfg.dailyBudgetEnabled),
+                disabled: agentSaving,
+                onChange: (e) => void saveAgentPatch({ dailyBudgetEnabled: Boolean(e.target.checked) })
+              }),
+              h("span", null, "\u9650\u5236\u6BCF\u65E5 Token \u9884\u7B97\uFF08\u5173\u95ED = \u65E0\u9650\u5236\uFF0C\u9002\u5408\u514D\u8D39\u6216\u672C\u5730\u6A21\u578B\uFF09")
+            ),
+            h(
+              "div",
+              { className: "mx-row", style: { gap: 6, flexWrap: "wrap" } },
+              h("input", {
+                className: "mx-input",
+                type: "number",
+                min: 0,
+                style: { width: 130 },
+                value: agentBudgetInput,
+                disabled: !cfg.dailyBudgetEnabled || agentSaving,
+                onChange: (e) => setAgentBudgetInput(String(e.target.value))
+              }),
+              h(
+                "button",
+                {
+                  className: "mx-btn secondary",
+                  disabled: !cfg.dailyBudgetEnabled || agentSaving,
+                  onClick: () => void saveAgentPatch({
+                    dailyBudgetEnabled: true,
+                    dailyTokenBudget: Math.max(0, Math.floor(Number(agentBudgetInput) || 0))
+                  })
+                },
+                "\u4FDD\u5B58\u4E0A\u9650"
+              ),
+              [
+                ["\u65E0\u9650\u5236", 0, false],
+                ["100K", 1e5, true],
+                ["500K", 5e5, true],
+                ["1M", 1e6, true]
+              ].map(
+                ([lbl, val, en2]) => h(
+                  "button",
+                  {
+                    key: String(lbl),
+                    className: "mx-btn secondary",
+                    disabled: agentSaving,
+                    onClick: () => {
+                      setAgentBudgetInput(String(val));
+                      void saveAgentPatch({ dailyBudgetEnabled: Boolean(en2), dailyTokenBudget: Number(val) });
+                    }
+                  },
+                  String(lbl)
+                )
+              )
+            ),
+            h(
+              "div",
+              { className: "mx-card-sub", style: { marginTop: 8 } },
+              `\u4ECA\u65E5\u5DF2\u7528\uFF1A${Number(usage.totalTokens || 0).toLocaleString()} tokens\uFF08${usage.callsCount || 0} \u6B21\u8C03\u7528\uFF09 \xB7 \u5F53\u524D\u7B56\u7565\uFF1A${budget.unlimited ? "\u65E0\u9650\u5236" : `${Number(budget.limitTokens || 0).toLocaleString()} tokens/\u5929`}`
+            )
+          ),
+          h(
+            "div",
+            { className: "mx-row", style: { gap: 8 } },
+            h(
+              "button",
+              { className: "mx-btn", disabled: agentSaving, onClick: () => void runAgentSleepNow() },
+              agentSaving ? "\u5904\u7406\u4E2D..." : "\u7ACB\u5373\u6267\u884C\u4E00\u6B21\u7761\u7720\u6574\u7406"
+            ),
+            h(
+              "button",
+              { className: "mx-btn secondary", onClick: () => void loadAgentStatus() },
+              "\u5237\u65B0\u6A21\u578B\u76EE\u5F55"
+            )
+          ),
+          agentRunOut ? h("pre", { className: "mx-pre", style: { marginTop: 10 } }, agentRunOut) : null
+        ),
+        h(
+          "div",
+          { className: "mx-bento-card" },
+          h(
+            "div",
+            { className: "mx-card-head" },
+            h("span", { className: "mx-card-title" }, "\u5927\u8111\u5065\u5EB7\u4F53\u68C0\uFF08OKF v0.3 Lint\uFF09")
+          ),
+          h(
+            "div",
+            { className: "mx-card-sub", style: { marginBottom: 10 } },
+            "\u68C0\u67E5\u5E76\u81EA\u6108 superseded_by \u65AD\u94FE/\u73AF\u8DEF/\u591A\u8DF3\u94FE\u3001\u60AC\u7A7A Tunnel\u3001L1 \u7B80\u62A5\u8D85\u9884\u7B97\u3001\u8FC7\u671F\u4F4E\u6D3B\u5361\u7247\u4EE5\u53CA Vault \u5E7D\u7075\u6587\u4EF6\uFF08\u5E73\u65F6\u4F1A\u968F\u540E\u53F0\u81EA\u8FDB\u5316\u81EA\u52A8\u8FD0\u884C\uFF09\u3002"
+          ),
+          h(
+            "div",
+            { className: "mx-row", style: { gap: 8, marginBottom: 10 } },
+            h(
+              "button",
+              { className: "mx-btn secondary", disabled: lintLoading, onClick: () => void runLintAudit(false) },
+              lintLoading ? "\u68C0\u67E5\u4E2D..." : "\u53EA\u8BFB\u4F53\u68C0"
+            ),
+            h(
+              "button",
+              { className: "mx-btn", disabled: lintLoading, onClick: () => void runLintAudit(true) },
+              lintLoading ? "\u4FEE\u590D\u4E2D..." : "\u4F53\u68C0\u5E76\u81EA\u52A8\u4FEE\u590D"
+            )
+          ),
+          lintReport ? h("pre", { className: "mx-pre" }, JSON.stringify(lintReport, null, 2)) : h("div", { className: "mx-card-sub" }, "\u70B9\u51FB\u4E0A\u65B9\u6309\u94AE\u67E5\u770B\u5F53\u524D\u8BB0\u5FC6\u5E93\u5065\u5EB7\u5EA6\u62A5\u544A\u3002")
+        )
+      );
+    })() : null,
+    // VIEW 6: Multi-Host MCP Setup
     view === "setup" ? h(
       "div",
       { className: "mx-bento-mid" },

@@ -148,6 +148,38 @@ struct EvolveRequest {
     wing_slug: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct LintQuery {
+    wing: Option<String>,
+    fix: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct IngestRequest {
+    cwd: String,
+    wing_slug: Option<String>,
+    force: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct RecentDrawersQuery {
+    wing: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize)]
+struct BriefOverrideRequest {
+    wing_slug: String,
+    brief_markdown: String,
+}
+
+#[derive(Deserialize)]
+struct SupersedeRequest {
+    old_id: String,
+    new_id: String,
+    note: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct DaemonInfo {
     pub pid: u32,
@@ -230,14 +262,20 @@ pub async fn run_daemon(bind_host: &str, port: u16) -> Result<(), Box<dyn std::e
         .route("/api/memory/:id", delete(delete_memory))
         .route("/api/memory/:id/archive", post(post_archive_memory))
         .route("/api/brief", get(get_brief))
+        .route("/api/brief/override", post(post_brief_override))
         .route("/api/drawer/:id", get(get_drawer))
+        .route("/api/drawers/recent", get(get_recent_drawers))
         .route("/api/recall", post(post_recall))
         .route("/api/save", post(post_save))
+        .route("/api/memory/supersede", post(post_supersede))
         .route("/api/code", post(post_code))
         .route("/api/capture", post(post_capture))
         .route("/api/compact/start", post(post_compact_start))
         .route("/api/compact/snapshot", post(post_compact_snapshot))
         .route("/api/evolve", post(post_evolve))
+        .route("/api/lint", get(get_lint))
+        .route("/api/lint/fix", post(post_lint_fix))
+        .route("/api/ingest", post(post_ingest))
         .with_state(state);
 
     let addr: SocketAddr = format!("{bind_host}:{port}").parse()?;
@@ -660,5 +698,105 @@ async fn post_evolve(
     match run_autonomous_evolve(&st, req.wing_slug.as_deref()) {
         Ok(rep) => Json(rep).into_response(),
         Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+async fn get_lint(
+    State(st): State<DaemonState>,
+    Query(q): Query<LintQuery>,
+) -> impl IntoResponse {
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.lint(q.wing.as_deref(), Some(&st.vault_dir), q.fix.unwrap_or(false)) {
+        Ok(rep) => Json(rep).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn post_lint_fix(
+    State(st): State<DaemonState>,
+    req_opt: Option<Json<EvolveRequest>>,
+) -> impl IntoResponse {
+    let req = req_opt.map(|j| j.0).unwrap_or_default();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.lint(req.wing_slug.as_deref(), Some(&st.vault_dir), true) {
+        Ok(rep) => {
+            if rep.issues_fixed > 0 {
+                let _ = sync_vault(&g, &st.vault_dir);
+            }
+            Json(rep).into_response()
+        }
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn post_ingest(
+    State(st): State<DaemonState>,
+    Json(req): Json<IngestRequest>,
+) -> impl IntoResponse {
+    st.mark_dirty(false);
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    let cwd = PathBuf::from(req.cwd.trim());
+    match g.ingest_workspace(&cwd, req.wing_slug.as_deref(), req.force.unwrap_or(false)) {
+        Ok(rep) => {
+            if rep.memories_created > 0 {
+                let _ = sync_vault(&g, &st.vault_dir);
+            }
+            Json(rep).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn get_recent_drawers(
+    State(st): State<DaemonState>,
+    Query(q): Query<RecentDrawersQuery>,
+) -> impl IntoResponse {
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    let wing = q.wing.as_deref().filter(|s| !s.trim().is_empty());
+    match g.list_recent_drawers(wing, q.limit.unwrap_or(12)) {
+        Ok(list) => Json(serde_json::json!({ "ok": true, "drawers": list })).into_response(),
+        Err(e) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn post_brief_override(
+    State(st): State<DaemonState>,
+    Json(req): Json<BriefOverrideRequest>,
+) -> impl IntoResponse {
+    st.touch();
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.override_l1_brief(&req.wing_slug, &req.brief_markdown) {
+        Ok(brief) => {
+            let _ = sync_vault(&g, &st.vault_dir);
+            Json(serde_json::json!({ "ok": true, "brief": brief })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+async fn post_supersede(
+    State(st): State<DaemonState>,
+    Json(req): Json<SupersedeRequest>,
+) -> impl IntoResponse {
+    st.mark_dirty(false);
+    let Ok(g) = st.store.lock() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned").into_response();
+    };
+    match g.supersede_memory(&req.old_id, &req.new_id, req.note.as_deref()) {
+        Ok(()) => {
+            let _ = sync_vault(&g, &st.vault_dir);
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Err(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }

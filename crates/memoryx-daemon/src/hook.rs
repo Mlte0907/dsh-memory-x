@@ -428,6 +428,9 @@ mod tests {
                 confidence: Some(0.9),
                 supersedes_id: None,
                 external_embedding: None,
+                stale_after: None,
+                sources: None,
+                trust_tier: None,
             })
             .unwrap();
 

@@ -12,6 +12,8 @@ const CODE_MODE_DTS_COMPACT = `declare const mem: {
   save(input: { hall: string; title: string; summary: string; body?: string; wing?: string; room?: string; source_host?: string; cause?: string; outcome?: string; prevention?: string; supersedes_id?: string }): { id: string; wing_slug: string; source_host: string; title: string };
 };`
 
+import { isSubagentHeader } from './lifecycle-hook.js'
+
 function resolveExecCwd(exec: ToolRunContext): string | undefined {
   return exec?.cwd ?? exec?.session?.header?.cwd ?? exec?.agent?.session?.header?.cwd
 }
@@ -21,8 +23,8 @@ function resolveSessionId(exec: ToolRunContext): string | undefined {
 }
 
 function isSubagentExec(exec: ToolRunContext): boolean {
-  const parent = exec?.session?.header?.parentSession ?? exec?.agent?.session?.header?.parentSession
-  return typeof parent === 'string' && parent.trim().length > 0
+  const header = exec?.session?.header ?? exec?.agent?.session?.header
+  return isSubagentHeader(header)
 }
 
 export function buildMemoryTools(client: MemoryXClient, config: MemoryXConfig): ToolDefinition[] {

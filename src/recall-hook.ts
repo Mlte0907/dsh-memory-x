@@ -1,4 +1,5 @@
 import type { MemoryXClient } from './daemon-client.js'
+import { isSubagentHeader } from './lifecycle-hook.js'
 import type {
   AgentLike,
   CordisContext,
@@ -9,8 +10,7 @@ import type {
 } from './types.js'
 
 function isSubagentSession(session?: SessionLike): boolean {
-  const parent = session?.header?.parentSession
-  return typeof parent === 'string' && parent.trim().length > 0
+  return isSubagentHeader(session?.header)
 }
 
 export const SECTION_NAME = 'memoryx:brain'
@@ -189,7 +189,6 @@ export function installRecallHook(
   }
 
   ctx.on('agent/created', onAgentReady)
-  ctx.on('agent/session-start', onAgentReady)
 
   ctx.on('session/disposed', (session: { id?: string; header?: { id?: string } }) => {
     const sid = String(session?.id ?? session?.header?.id ?? '')

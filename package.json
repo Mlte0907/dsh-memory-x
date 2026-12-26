@@ -31,7 +31,7 @@
     "dsh": ">=0.2.3-alpha.3 <0.5.0-0"
   },
   "scripts": {
-    "build": "node ./node_modules/esbuild/bin/esbuild src/index.ts --bundle --format=esm --platform=node --target=node22 --packages=external --outfile=dist/index.mjs && node scripts/build-client.mjs",
+    "build": "esbuild src/index.ts --bundle --format=esm --platform=node --target=node22 --packages=external --outfile=dist/index.mjs && node scripts/build-client.mjs",
     "typecheck": "node ./node_modules/typescript/bin/tsc --noEmit",
     "build:rust": "cargo build --release",
     "test": "node --test tests/*.test.mjs"

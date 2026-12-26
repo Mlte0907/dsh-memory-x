@@ -1,4 +1,5 @@
 import type { MemoryXClient } from './daemon-client.js'
+import type { MemoryAgentController } from './memory-agent.js'
 import type { RecallController } from './recall-hook.js'
 import type { CordisContext, LoggerLike, MemoryXConfig, SessionLike } from './types.js'
 
@@ -46,6 +47,29 @@ function extractTextFromEventData(data: unknown): string {
   return ''
 }
 
+/**
+ * Extract readable text from DSH 0.4 `compaction/summary` payloads, where
+ * `summary` is a `ContentBlock[]` rather than a plain string
+ * (app.asar/dsh/node_modules/@deepseek-ai/dsh-compaction/src/types.ts:48-51).
+ * Reasoning/tool blocks are skipped to avoid polluting checkpoint drawers.
+ */
+function extractTextFromSummaryBlocks(blocks: unknown[]): string {
+  return blocks
+    .map((item) => {
+      if (!item || typeof item !== 'object') return ''
+      const blk = item as { type?: unknown; text?: unknown }
+      if (typeof blk.type === 'string' && SKIPPED_BLOCK_TYPES.has(blk.type.toLowerCase())) {
+        return ''
+      }
+      if (blk.type === undefined || blk.type === 'text' || blk.type === 'output_text' || blk.type === 'input_text') {
+        return typeof blk.text === 'string' ? blk.text : ''
+      }
+      return ''
+    })
+    .filter(Boolean)
+    .join('\n')
+}
+
 function isSyntheticSystemText(text: string): boolean {
   const trimmed = text.trim()
   return (
@@ -56,9 +80,28 @@ function isSyntheticSystemText(text: string): boolean {
   )
 }
 
-function isSubagentSession(session?: SessionLike): boolean {
-  const parent = session?.header?.parentSession
+/**
+ * DSH 0.4 session classification: `parentSession` alone does NOT mark a
+ * subagent (it is also set for side conversations, rewind children and legacy
+ * forks); use `origin === 'subagent'` or `delegationDepth > 0`
+ * (app.asar/dsh/node_modules/@deepseek-ai/dsh-session/src/types.ts:114-140).
+ * Fall back to the legacy parentSession check when both new fields are absent
+ * so older persisted sessions keep their previous behavior.
+ */
+export function isSubagentHeader(header?: {
+  parentSession?: string
+  origin?: string
+  delegationDepth?: number
+}): boolean {
+  if (header?.origin !== undefined || typeof header?.delegationDepth === 'number') {
+    return header.origin === 'subagent' || (typeof header.delegationDepth === 'number' && header.delegationDepth > 0)
+  }
+  const parent = header?.parentSession
   return typeof parent === 'string' && parent.trim().length > 0
+}
+
+function isSubagentSession(session?: SessionLike): boolean {
+  return isSubagentHeader(session?.header)
 }
 
 export function installLifecycleHook(
@@ -67,6 +110,7 @@ export function installLifecycleHook(
   recallCtrl: RecallController,
   config: MemoryXConfig,
   logger: LoggerLike,
+  agentCtrl?: MemoryAgentController,
 ): void {
   const buffers = new Map<string, PendingTurn>()
   const inflight = new Set<Promise<void>>()
@@ -95,15 +139,22 @@ export function installLifecycleHook(
     b.userChunks = []
     b.assistantChunks = []
     if (!userText && !assistantText) return
+    const turnCwd = b.cwd
 
     track(
       client
         .capture({
           session_id: sessionId,
-          cwd: b.cwd,
+          cwd: turnCwd,
           user_text: userText || undefined,
           assistant_text: assistantText || undefined,
           distill,
+        })
+        .then(() => {
+          if (distill && agentCtrl) {
+            agentCtrl.maybeAutoIngest(turnCwd)
+            agentCtrl.notifyTurnCaptured()
+          }
         })
         .catch((err) => {
           logger.debug?.(`[dsh-memory-x] capture failed: ${String(err)}`)
@@ -134,10 +185,13 @@ export function installLifecycleHook(
 
       if (t === 'compaction/start' || t === 'compaction/summary') {
         flushTurn(sid, true)
+        const data = event.data as Record<string, unknown> | undefined
         const summaryText =
-          typeof event.data?.summary === 'string'
-            ? event.data.summary
-            : extractTextFromEventData(event.data)
+          Array.isArray(data?.summary)
+            ? extractTextFromSummaryBlocks(data.summary)
+            : typeof data?.summary === 'string'
+              ? data.summary
+              : extractTextFromEventData(event.data)
         track(
           client
             .compactStart({

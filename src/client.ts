@@ -59,6 +59,8 @@ const PLATFORM_META: Record<string, { label: string; color: string }> = {
   cursor: { label: 'Cursor', color: '#34d399' },
   codex: { label: 'Codex', color: '#a3e635' },
   'memoryx-evolve': { label: '自进化', color: '#fbbf24' },
+  'memoryx-agent': { label: '海马体', color: '#f472b6' },
+  'memoryx-ingest': { label: '冷启动编译', color: '#2dd4bf' },
   'code-mode': { label: 'Code Mode', color: '#22d3ee' },
   cli: { label: 'CLI', color: '#94a3b8' },
   mcp: { label: 'MCP', color: '#818cf8' },
@@ -1210,8 +1212,10 @@ function GalaxyGraphView(props: {
                   const isMatch = q ? String(n.title || '').toLowerCase().includes(q) : true
                   const inNeighborhood = !hoverId || neighborSet.has(n.id)
                   const op = !isMatch ? 0.16 : inNeighborhood ? 1 : 0.24
-                  const radius = Math.min(14, 5 + Math.sqrt((n.degree ?? 0) + 1) * 1.7 + Number(n.importance ?? 0.7) * 2.4)
-                  const showLabel = isSel || isHover || (q && isMatch) || (n.degree ?? 0) >= 2 || nodes.length <= 16
+                  const hubBoost = Number(n.hub_score ?? 0) * 4.2
+                  const radius = Math.min(16, 5 + Math.sqrt((n.degree ?? 0) + 1) * 1.5 + Number(n.importance ?? 0.7) * 2.0 + hubBoost)
+                  const isHub = Number(n.hub_score ?? 0) >= 0.75
+                  const showLabel = isSel || isHover || isHub || (q && isMatch) || (n.degree ?? 0) >= 2 || nodes.length <= 16
                   return h(
                     'g',
                     {
@@ -1225,8 +1229,8 @@ function GalaxyGraphView(props: {
                         props.onSelectNode(n.id)
                       },
                     },
-                    (isSel || isHover)
-                      ? h('circle', { r: radius + 6, fill: col, opacity: 0.22, filter: 'url(#mx-glow)' })
+                    (isSel || isHover || isHub)
+                      ? h('circle', { r: radius + (isHub ? 7 : 6), fill: col, opacity: isSel || isHover ? 0.24 : 0.12, filter: 'url(#mx-glow)' })
                       : null,
                     h('circle', {
                       r: radius,
@@ -1295,7 +1299,14 @@ function GalaxyGraphView(props: {
 }
 
 function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
-  const [view, setView] = useState<'overview' | 'graph' | 'palace' | 'brief' | 'search' | 'setup'>('overview')
+  const [view, setView] = useState<'overview' | 'graph' | 'palace' | 'brief' | 'search' | 'agent' | 'setup'>('overview')
+  const [agentStatus, setAgentStatus] = useState<any>(null)
+  const [agentSaving, setAgentSaving] = useState<boolean>(false)
+  const [agentRunOut, setAgentRunOut] = useState<string>('')
+  const [agentModelRef, setAgentModelRef] = useState<string>('')
+  const [agentBudgetInput, setAgentBudgetInput] = useState<string>('0')
+  const [lintReport, setLintReport] = useState<any>(null)
+  const [lintLoading, setLintLoading] = useState<boolean>(false)
   const [analytics, setAnalytics] = useState<any>(null)
   const [version, setVersion] = useState<string>('')
   const [selectedWing, setSelectedWing] = useState<string>('')
@@ -1432,16 +1443,89 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
     void loadAll()
   }, [hallFilter])
 
+  const loadAgentStatus = useCallback(async () => {
+    try {
+      const res = await fetchJson<any>(`${BASE}/agent/config`)
+      setAgentStatus(res)
+      const p = String(res?.config?.provider ?? '').trim()
+      const m = String(res?.config?.model ?? '').trim()
+      setAgentModelRef(p && m ? `${p}/${m}` : m)
+      setAgentBudgetInput(String(res?.config?.dailyTokenBudget ?? 0))
+    } catch {
+      // ignore
+    }
+  }, [])
+
+  const saveAgentPatch = async (patch: Record<string, unknown>) => {
+    setAgentSaving(true)
+    try {
+      const res = await fetchJson<any>(`${BASE}/agent/config`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      })
+      setAgentStatus(res)
+      const p = String(res?.config?.provider ?? '').trim()
+      const m = String(res?.config?.model ?? '').trim()
+      setAgentModelRef(p && m ? `${p}/${m}` : m)
+      setAgentBudgetInput(String(res?.config?.dailyTokenBudget ?? 0))
+    } catch (err) {
+      setAgentRunOut(`保存失败: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setAgentSaving(false)
+    }
+  }
+
+  const runAgentSleepNow = async () => {
+    setAgentSaving(true)
+    setAgentRunOut('海马体正在后台整理记忆...')
+    try {
+      const res = await fetchJson<any>(`${BASE}/agent/run`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ wing_slug: selectedWing || undefined }),
+      })
+      setAgentRunOut(JSON.stringify(res, null, 2))
+      void loadAgentStatus()
+      void loadAll(selectedWing)
+    } catch (err) {
+      setAgentRunOut(`整理失败: ${err instanceof Error ? err.message : String(err)}`)
+    } finally {
+      setAgentSaving(false)
+    }
+  }
+
+  const runLintAudit = async (autoFix: boolean) => {
+    setLintLoading(true)
+    try {
+      const res = autoFix
+        ? await fetchJson<any>(`${BASE}/lint/fix`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ wing_slug: selectedWing || undefined }),
+          })
+        : await fetchJson<any>(`${BASE}/lint${selectedWing ? `?wing=${encodeURIComponent(selectedWing)}` : ''}`)
+      setLintReport(res?.report ?? res)
+    } catch (err) {
+      setLintReport({ error: err instanceof Error ? err.message : String(err) })
+    } finally {
+      setLintLoading(false)
+    }
+  }
+
   useEffect(() => {
     if (view === 'setup' && !setupInfo) {
       fetchJson<any>(`${BASE}/setup`)
         .then((res) => setSetupInfo(res))
         .catch(() => {})
     }
+    if (view === 'agent' && !agentStatus) {
+      void loadAgentStatus()
+    }
     if (view === 'graph' && !graphData) {
       void loadGraph()
     }
-  }, [view, setupInfo, graphData])
+  }, [view, setupInfo, graphData, agentStatus])
 
   useEffect(() => {
     if (view === 'palace' && selectedCardId) {
@@ -1594,6 +1678,7 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
             ['palace', `笔记与宫殿 (${memories.length})`],
             ['brief', 'L1 简报'],
             ['search', '检索 & Code Mode'],
+            ['agent', '海马体设置'],
             ['setup', '多宿主接入'],
           ].map(([id, label]) =>
             h(
@@ -2315,7 +2400,247 @@ function MemoryXPanel(props: { currentCwd?: () => string | undefined }) {
         )
       : null,
 
-    // VIEW 5: Multi-Host MCP Setup
+    // VIEW 5: Hippocampus Memory Agent Settings + Health Lint
+    view === 'agent'
+      ? (() => {
+          const cfg = agentStatus?.config || {
+            enabled: false,
+            provider: '',
+            model: '',
+            dailyBudgetEnabled: false,
+            dailyTokenBudget: 0,
+            autoIngest: true,
+          }
+          const usage = agentStatus?.usage || { date: '', totalTokens: 0, callsCount: 0 }
+          const budget = agentStatus?.budget || { unlimited: true, usedTokens: 0, limitTokens: 0 }
+          const providers: any[] = Array.isArray(agentStatus?.providers) ? agentStatus.providers : []
+          const parseRef = (ref: string) => {
+            const idx = ref.indexOf('/')
+            if (idx > 0) return { provider: ref.slice(0, idx).trim(), model: ref.slice(idx + 1).trim() }
+            return { provider: cfg.provider || '', model: ref.trim() }
+          }
+          return h(
+            'div',
+            { className: 'mx-bento-mid' },
+            h(
+              'div',
+              { className: 'mx-bento-card' },
+              h(
+                'div',
+                { className: 'mx-card-head' },
+                h('span', { className: 'mx-card-title' }, '海马体记忆智能体（DSH 模型副脑）'),
+                h(
+                  'span',
+                  { className: 'mx-pill' },
+                  agentStatus?.llmAvailable ? '宿主 LLM 已就绪' : '仅本地 Rust 规则模式',
+                ),
+              ),
+              h(
+                'div',
+                { className: 'mx-card-sub', style: { marginBottom: 10 } },
+                '启用后，MemoryX 将在后台空闲期复用你在 DSH 中配置的模型执行语义蒸馏、冲突裁决与 L1 简报重编；热路径召回仍 100% 本地毫秒级执行。未启用、失败或超预算时自动无缝回退纯 Rust 规则引擎。',
+              ),
+              h(
+                'label',
+                { className: 'mx-row', style: { gap: 8, marginBottom: 10, cursor: 'pointer' } },
+                h('input', {
+                  type: 'checkbox',
+                  checked: Boolean(cfg.enabled),
+                  disabled: agentSaving,
+                  onChange: (e: any) => void saveAgentPatch({ enabled: Boolean(e.target.checked) }),
+                }),
+                h('span', null, '启用海马体记忆智能体'),
+              ),
+              h(
+                'div',
+                { style: { marginBottom: 10 } },
+                h('div', { className: 'mx-card-sub', style: { marginBottom: 4 } }, '选择或输入模型（provider/model）：'),
+                h(
+                  'div',
+                  { className: 'mx-row', style: { gap: 8 } },
+                  providers.length > 0
+                    ? h(
+                        'select',
+                        {
+                          className: 'mx-select',
+                          value: providers.some((p) => (p.models || []).some((m: any) => `${p.id}/${m.id}` === agentModelRef))
+                            ? agentModelRef
+                            : '',
+                          onChange: (e: any) => {
+                            const val = String(e.target.value)
+                            if (!val) return
+                            setAgentModelRef(val)
+                            const { provider, model } = parseRef(val)
+                            void saveAgentPatch({ provider, model })
+                          },
+                        },
+                        h('option', { value: '' }, '-- 从 DSH 已配置模型中选择 --'),
+                        providers.map((p) =>
+                          h(
+                            'optgroup',
+                            { key: p.id, label: p.name || p.id },
+                            (p.models || []).map((m: any) =>
+                              h(
+                                'option',
+                                { key: `${p.id}/${m.id}`, value: `${p.id}/${m.id}` },
+                                `${m.name || m.id} (${p.id}/${m.id})`,
+                              ),
+                            ),
+                          ),
+                        ),
+                      )
+                    : null,
+                  h('input', {
+                    className: 'mx-input',
+                    style: { minWidth: 200 },
+                    value: agentModelRef,
+                    placeholder: 'provider/model',
+                    onChange: (e: any) => setAgentModelRef(String(e.target.value)),
+                  }),
+                  h(
+                    'button',
+                    {
+                      className: 'mx-btn secondary',
+                      disabled: agentSaving,
+                      onClick: () => {
+                        const { provider, model } = parseRef(agentModelRef)
+                        void saveAgentPatch({ provider, model })
+                      },
+                    },
+                    '保存模型',
+                  ),
+                ),
+              ),
+              h(
+                'div',
+                {
+                  style: {
+                    padding: 10,
+                    borderRadius: 8,
+                    border: '1px solid rgba(148,163,184,0.2)',
+                    marginBottom: 10,
+                  },
+                },
+                h(
+                  'label',
+                  { className: 'mx-row', style: { gap: 8, marginBottom: 8, cursor: 'pointer' } },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: Boolean(cfg.dailyBudgetEnabled),
+                    disabled: agentSaving,
+                    onChange: (e: any) =>
+                      void saveAgentPatch({ dailyBudgetEnabled: Boolean(e.target.checked) }),
+                  }),
+                  h('span', null, '限制每日 Token 预算（关闭 = 无限制，适合免费或本地模型）'),
+                ),
+                h(
+                  'div',
+                  { className: 'mx-row', style: { gap: 6, flexWrap: 'wrap' } },
+                  h('input', {
+                    className: 'mx-input',
+                    type: 'number',
+                    min: 0,
+                    style: { width: 130 },
+                    value: agentBudgetInput,
+                    disabled: !cfg.dailyBudgetEnabled || agentSaving,
+                    onChange: (e: any) => setAgentBudgetInput(String(e.target.value)),
+                  }),
+                  h(
+                    'button',
+                    {
+                      className: 'mx-btn secondary',
+                      disabled: !cfg.dailyBudgetEnabled || agentSaving,
+                      onClick: () =>
+                        void saveAgentPatch({
+                          dailyBudgetEnabled: true,
+                          dailyTokenBudget: Math.max(0, Math.floor(Number(agentBudgetInput) || 0)),
+                        }),
+                    },
+                    '保存上限',
+                  ),
+                  [
+                    ['无限制', 0, false],
+                    ['100K', 100000, true],
+                    ['500K', 500000, true],
+                    ['1M', 1000000, true],
+                  ].map(([lbl, val, en]) =>
+                    h(
+                      'button',
+                      {
+                        key: String(lbl),
+                        className: 'mx-btn secondary',
+                        disabled: agentSaving,
+                        onClick: () => {
+                          setAgentBudgetInput(String(val))
+                          void saveAgentPatch({ dailyBudgetEnabled: Boolean(en), dailyTokenBudget: Number(val) })
+                        },
+                      },
+                      String(lbl),
+                    ),
+                  ),
+                ),
+                h(
+                  'div',
+                  { className: 'mx-card-sub', style: { marginTop: 8 } },
+                  `今日已用：${Number(usage.totalTokens || 0).toLocaleString()} tokens（${usage.callsCount || 0} 次调用） · 当前策略：${
+                    budget.unlimited
+                      ? '无限制'
+                      : `${Number(budget.limitTokens || 0).toLocaleString()} tokens/天`
+                  }`,
+                ),
+              ),
+              h(
+                'div',
+                { className: 'mx-row', style: { gap: 8 } },
+                h(
+                  'button',
+                  { className: 'mx-btn', disabled: agentSaving, onClick: () => void runAgentSleepNow() },
+                  agentSaving ? '处理中...' : '立即执行一次睡眠整理',
+                ),
+                h(
+                  'button',
+                  { className: 'mx-btn secondary', onClick: () => void loadAgentStatus() },
+                  '刷新模型目录',
+                ),
+              ),
+              agentRunOut ? h('pre', { className: 'mx-pre', style: { marginTop: 10 } }, agentRunOut) : null,
+            ),
+            h(
+              'div',
+              { className: 'mx-bento-card' },
+              h(
+                'div',
+                { className: 'mx-card-head' },
+                h('span', { className: 'mx-card-title' }, '大脑健康体检（OKF v0.3 Lint）'),
+              ),
+              h(
+                'div',
+                { className: 'mx-card-sub', style: { marginBottom: 10 } },
+                '检查并自愈 superseded_by 断链/环路/多跳链、悬空 Tunnel、L1 简报超预算、过期低活卡片以及 Vault 幽灵文件（平时会随后台自进化自动运行）。',
+              ),
+              h(
+                'div',
+                { className: 'mx-row', style: { gap: 8, marginBottom: 10 } },
+                h(
+                  'button',
+                  { className: 'mx-btn secondary', disabled: lintLoading, onClick: () => void runLintAudit(false) },
+                  lintLoading ? '检查中...' : '只读体检',
+                ),
+                h(
+                  'button',
+                  { className: 'mx-btn', disabled: lintLoading, onClick: () => void runLintAudit(true) },
+                  lintLoading ? '修复中...' : '体检并自动修复',
+                ),
+              ),
+              lintReport
+                ? h('pre', { className: 'mx-pre' }, JSON.stringify(lintReport, null, 2))
+                : h('div', { className: 'mx-card-sub' }, '点击上方按钮查看当前记忆库健康度报告。'),
+            ),
+          )
+        })()
+      : null,
+
+    // VIEW 6: Multi-Host MCP Setup
     view === 'setup'
       ? h(
           'div',

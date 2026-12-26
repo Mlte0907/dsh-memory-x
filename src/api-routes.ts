@@ -1,4 +1,5 @@
 import { readPackageVersion, type MemoryXClient } from './daemon-client.js'
+import type { MemoryAgentController } from './memory-agent.js'
 import type { CordisContext, LoggerLike } from './types.js'
 
 export const API_BASE = '/api/memoryx'
@@ -122,6 +123,7 @@ export function registerMemoryXApi(
   ctx: CordisContext,
   client: MemoryXClient,
   logger: LoggerLike,
+  agentCtrl?: MemoryAgentController,
 ): void {
   const attach = (targetCtx: CordisContext) => {
     const connection = targetCtx.get?.<ConnectionServiceLike>('connection')
@@ -395,6 +397,79 @@ export function registerMemoryXApi(
       if (!id) return jsonResponse({ ok: false, error: 'id is required' }, 400)
       const res = await client.deleteMemory(id)
       return jsonResponse(res)
+    })
+
+    addRoute('/lint', ['GET'], async (_req, url) => {
+      const wing = url.searchParams.get('wing') || undefined
+      const fix = url.searchParams.get('fix') === 'true'
+      try {
+        const report = await client.getLint({ wing, fix })
+        return jsonResponse({ ok: true, report })
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('HTTP 404')) {
+          return jsonResponse({ ok: false, error: 'Upgrade MemoryX daemon binary to enable lint' }, 501)
+        }
+        throw err
+      }
+    })
+
+    addRoute('/lint/fix', ['POST'], async (request) => {
+      const body = await parseJsonBody(request)
+      const wing = typeof body.wing_slug === 'string' ? body.wing_slug : undefined
+      const report = await client.fixLint(wing)
+      return jsonResponse({ ok: true, report })
+    })
+
+    addRoute('/ingest', ['POST'], async (request) => {
+      const body = await parseJsonBody(request)
+      const cwd = String(body.cwd ?? '').trim()
+      if (!cwd) return jsonResponse({ ok: false, error: 'cwd is required' }, 400)
+      const wing = typeof body.wing_slug === 'string' ? body.wing_slug : undefined
+      const force = body.force === true
+      const report = await client.ingestWorkspace(cwd, wing, force)
+      return jsonResponse({ ok: Boolean(report), report })
+    })
+
+    addRoute('/agent/config', ['GET'], async () => {
+      if (!agentCtrl) {
+        return jsonResponse({ ok: false, error: 'Memory agent controller unavailable' }, 503)
+      }
+      const status = await agentCtrl.getStatus()
+      return jsonResponse({ ok: true, ...status })
+    })
+
+    addRoute('/agent/config', ['POST'], async (request) => {
+      if (!agentCtrl) {
+        return jsonResponse({ ok: false, error: 'Memory agent controller unavailable' }, 503)
+      }
+      const body = await parseJsonBody(request)
+      const patch: Record<string, unknown> = {}
+      if (typeof body.enabled === 'boolean') patch.enabled = body.enabled
+      if (typeof body.provider === 'string') patch.provider = body.provider
+      if (typeof body.model === 'string') patch.model = body.model
+      if (typeof body.dailyBudgetEnabled === 'boolean') patch.dailyBudgetEnabled = body.dailyBudgetEnabled
+      if (body.dailyTokenBudget !== undefined) {
+        const n = Number(body.dailyTokenBudget)
+        if (!Number.isFinite(n) || n < 0) {
+          return jsonResponse({ ok: false, error: 'dailyTokenBudget must be a non-negative number' }, 400)
+        }
+        patch.dailyTokenBudget = Math.floor(n)
+      }
+      if (typeof body.autoIngest === 'boolean') patch.autoIngest = body.autoIngest
+      agentCtrl.updateConfig(patch)
+      const status = await agentCtrl.getStatus()
+      return jsonResponse({ ok: true, ...status })
+    })
+
+    addRoute('/agent/run', ['POST'], async (request) => {
+      if (!agentCtrl) {
+        return jsonResponse({ ok: false, error: 'Memory agent controller unavailable' }, 503)
+      }
+      const body = await parseJsonBody(request)
+      const wing = typeof body.wing_slug === 'string' ? body.wing_slug : undefined
+      const result = await agentCtrl.runSleepCycle(wing)
+      return jsonResponse({ ...result })
     })
 
     targetCtx.effect(() => () => {

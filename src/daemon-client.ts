@@ -562,6 +562,9 @@ export class MemoryXClient {
     supersedes_id?: string
     session_id?: string
     source_host?: string
+    stale_after?: string
+    trust_tier?: string
+    sources?: Array<{ kind: string; ref_id: string; label?: string; content_hash?: string }>
   }): Promise<Record<string, unknown>> {
     return this.request<Record<string, unknown>>('/api/save', {
       method: 'POST',
@@ -619,6 +622,77 @@ export class MemoryXClient {
       })
     } catch {
       return null
+    }
+  }
+
+  async getLint(opts: { wing?: string; fix?: boolean } = {}): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams()
+    if (opts.wing) params.set('wing', opts.wing)
+    if (opts.fix) params.set('fix', 'true')
+    const qs = params.toString()
+    return this.request<Record<string, unknown>>(`/api/lint${qs ? `?${qs}` : ''}`)
+  }
+
+  async fixLint(wingSlug?: string): Promise<Record<string, unknown>> {
+    return this.request<Record<string, unknown>>('/api/lint/fix', {
+      method: 'POST',
+      body: JSON.stringify(wingSlug ? { wing_slug: wingSlug } : {}),
+    })
+  }
+
+  async ingestWorkspace(cwd: string, wingSlug?: string, force = false): Promise<{
+    wing_slug: string
+    files_scanned: number
+    files_ingested: number
+    skipped_unchanged: number
+    skipped_injection: number
+    memories_created: number
+  } | null> {
+    try {
+      return await this.request('/api/ingest', {
+        method: 'POST',
+        body: JSON.stringify({ cwd, wing_slug: wingSlug, force }),
+      })
+    } catch {
+      return null
+    }
+  }
+
+  async getRecentDrawers(wingSlug?: string, limit = 10): Promise<Array<Record<string, unknown>>> {
+    const params = new URLSearchParams()
+    if (wingSlug) params.set('wing', wingSlug)
+    params.set('limit', String(limit))
+    try {
+      const res = await this.request<{ ok?: boolean; drawers?: Array<Record<string, unknown>> }>(
+        `/api/drawers/recent?${params.toString()}`,
+      )
+      return Array.isArray(res?.drawers) ? res.drawers : []
+    } catch {
+      return []
+    }
+  }
+
+  async overrideBrief(wingSlug: string, briefMarkdown: string): Promise<boolean> {
+    try {
+      await this.request('/api/brief/override', {
+        method: 'POST',
+        body: JSON.stringify({ wing_slug: wingSlug, brief_markdown: briefMarkdown }),
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async supersedeMemory(oldId: string, newId: string, note?: string): Promise<boolean> {
+    try {
+      await this.request('/api/memory/supersede', {
+        method: 'POST',
+        body: JSON.stringify({ old_id: oldId, new_id: newId, note }),
+      })
+      return true
+    } catch {
+      return false
     }
   }
 

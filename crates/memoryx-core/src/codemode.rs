@@ -218,14 +218,15 @@ pub fn run_code(
                 Some(d) => {
                     let total_chars = d.content.chars().count();
                     let truncated = total_chars > max_chars;
-                    let content: String = d.content.chars().take(max_chars).collect();
+                    let content_raw: String = d.content.chars().take(max_chars).collect();
+                    let fenced = crate::guard::fence_untrusted_raw(&d.id, &d.source_host, &content_raw);
                     let v = serde_json::json!({
                         "id": d.id,
                         "wing_slug": d.wing_slug,
                         "room_slug": d.room_slug,
                         "source_host": d.source_host,
                         "role": d.role,
-                        "content": content,
+                        "content": fenced,
                         "truncated": truncated,
                     });
                     json_to_js(&v, ctx)
@@ -376,6 +377,9 @@ pub fn run_code(
                         .and_then(|v| v.as_str())
                         .map(ToOwned::to_owned),
                     external_embedding: None,
+                    stale_after: None,
+                    sources: None,
+                    trust_tier: None,
                 })
                 .map_err(|e| make_err(e.to_string()))?;
 

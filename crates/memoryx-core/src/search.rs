@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use rusqlite::params;
 
-use crate::storage::{row_to_memory, sanitize_slug, MemoryStore, GLOBAL_WING};
+use crate::storage::{effective_trust_tier, row_to_memory, sanitize_slug, MemoryStore, GLOBAL_WING};
 use crate::tokenizer::{build_fts5_query, cosine_similarity, decode_f32_le, embed_local};
 use crate::types::{MemoryCard, MemoryStatus, RecallHit, RecallQuery, Result, ScoreBreakdown};
 
@@ -35,6 +35,7 @@ impl MemoryStore {
                     m.cause, m.outcome, m.prevention, m.drawer_id, m.source_host, m.session_id,
                     m.status, m.superseded_by, m.confidence, m.importance, m.strength, m.recall_count,
                     m.valid_from, m.valid_until, m.created_at, m.updated_at, m.last_recalled_at,
+                    m.trust_tier, m.verified_at, m.stale_after, m.sources_json,
                     v.vec_blob, v.is_external
              FROM memories m
              LEFT JOIN memory_vectors v ON v.memory_id = m.id
@@ -86,8 +87,8 @@ impl MemoryStore {
         let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(bind), |row| {
             let card = row_to_memory(row)?;
-            let blob: Option<Vec<u8>> = row.get(25)?;
-            let is_ext: Option<i64> = row.get(26)?;
+            let blob: Option<Vec<u8>> = row.get(29)?;
+            let is_ext: Option<i64> = row.get(30)?;
             Ok((card, blob.map(|b| decode_f32_le(&b)), is_ext.unwrap_or(0) != 0))
         })?;
 
@@ -103,10 +104,19 @@ impl MemoryStore {
 
         // If query string is empty, return top active memories sorted by importance & recency
         if query.query.trim().is_empty() {
+            let now = Utc::now();
             let mut hits: Vec<RecallHit> = candidates
                 .into_values()
                 .map(|(card, _, _)| {
-                    let score = card.importance * card.hall.recall_weight() * decay_factor(&card);
+                    let decay = decay_factor(&card);
+                    let trust_factor = effective_trust_tier(&card).recall_weight();
+                    let is_stale = card.stale_after.map(|t| now > t).unwrap_or(false);
+                    let freshness_factor = if is_stale { 0.72 } else { 1.0 };
+                    let score = card.importance
+                        * card.hall.recall_weight()
+                        * decay
+                        * trust_factor
+                        * freshness_factor;
                     RecallHit {
                         score,
                         breakdown: ScoreBreakdown {
@@ -115,7 +125,10 @@ impl MemoryStore {
                             rrf: 0.0,
                             scope_boost: 1.0,
                             hall_boost: card.hall.recall_weight(),
-                            decay_factor: decay_factor(&card),
+                            decay_factor: decay,
+                            trust_factor,
+                            freshness_factor,
+                            is_stale,
                             final_score: score,
                         },
                         memory: card,
@@ -193,14 +206,25 @@ impl MemoryStore {
 
             let hall_boost = card.hall.recall_weight();
             let decay = decay_factor(&card);
+            let trust_factor = effective_trust_tier(&card).recall_weight();
+            let now = Utc::now();
+            let is_stale = card.stale_after.map(|t| now > t).unwrap_or(false);
+            let freshness_factor = if is_stale { 0.72 } else { 1.0 };
             let status_factor = if card.status == MemoryStatus::Superseded {
                 0.55
             } else {
                 1.0
             };
             let importance_factor = 0.75 + 0.35 * card.importance;
-            let final_score =
-                rrf * 100.0 * scope_boost * hall_boost * decay * status_factor * importance_factor;
+            let final_score = rrf
+                * 100.0
+                * scope_boost
+                * hall_boost
+                * decay
+                * trust_factor
+                * freshness_factor
+                * status_factor
+                * importance_factor;
 
             if final_score >= min_score {
                 hits.push(RecallHit {
@@ -212,6 +236,9 @@ impl MemoryStore {
                         scope_boost,
                         hall_boost,
                         decay_factor: decay,
+                        trust_factor,
+                        freshness_factor,
+                        is_stale,
                         final_score,
                     },
                     memory: card,

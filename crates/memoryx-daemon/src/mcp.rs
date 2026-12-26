@@ -365,6 +365,9 @@ fn exec_write(ctx: &McpContext, args: &Value) -> Result<String, String> {
                 .and_then(|v| v.as_str())
                 .map(ToOwned::to_owned),
             external_embedding: None,
+            stale_after: None,
+            sources: None,
+            trust_tier: None,
         })
         .map_err(|e| e.to_string())?;
 
